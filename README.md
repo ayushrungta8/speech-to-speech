@@ -85,10 +85,9 @@ fewer live cues for interruptions than streaming transcription.
 If a voice provider requires credit, set `SPEECH_ATTRIBUTION` to its
 attribution text. The GPT-Live adapter includes it at call setup.
 
-Realtime Voice keeps speech detection and turn timing on the CPU. It does
-not load your transcription, inference, or speech models. The pinned
+Realtime Voice keeps speech detection and turn timing on the CPU. Your
+endpoints load the transcription, inference, and speech models. The pinned
 Hugging Face engine still brings PyTorch and other dependencies at install
-time. The old model-hosting setup is documented separately in [LEGACY.md](LEGACY.md)
-and is outside the installable package.
+time.
 
 Licensed under [Apache-2.0](LICENSE).
