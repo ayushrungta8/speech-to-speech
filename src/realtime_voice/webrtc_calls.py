@@ -1,7 +1,6 @@
-"""GPT-Live WebRTC media, authentication, and call lifecycle."""
+"""GPT-Live WebRTC media and session lifecycle."""
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -9,7 +8,7 @@ import re
 from contextlib import asynccontextmanager, suppress
 from fractions import Fraction
 from pathlib import Path
-from secrets import compare_digest, token_urlsafe
+from secrets import token_urlsafe
 from time import monotonic
 
 import av
@@ -17,12 +16,11 @@ from aiortc import AudioStreamTrack, RTCConfiguration, RTCIceServer, RTCPeerConn
 from aiortc.mediastreams import MediaStreamError
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field, ValidationError
-from websockets.asyncio.client import connect
-from websockets.exceptions import WebSocketException
+
+from .realtime_adapter import PCM_RATE as RATE, PipelineBusy
 
 LOG = logging.getLogger(__name__)
 TIMING = logging.getLogger("uvicorn.error")
-RATE = 24000
 SAMPLES = 480
 DISPLAY_EVENTS = {"session.started", "session.closed", "session.input_transcript.delta", "session.output_transcript.delta", "error"}
 COMMENTARY_BATCH_SECONDS = 0.08
@@ -48,16 +46,6 @@ class Offer(BaseModel):
 class Start(BaseModel):
     session: Settings
     transport: Offer
-
-
-def token(name: str) -> str:
-    if name in getattr(app.state, "credential_overrides", {}):
-        return app.state.credential_overrides[name]
-    return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text().strip()
-
-
-def authorized(header: str) -> bool:
-    return compare_digest(header.encode(), ("Bearer " + token("live-token")).encode())
 
 
 def media_config() -> RTCConfiguration:
@@ -90,12 +78,13 @@ class Playback(AudioStreamTrack):
         return frame
 
 
-
 class LiveCall:
-    def __init__(self, upstream):
-        self.voice_credit = None
+    def __init__(self, session, state):
+        self.voice_credit = state.voice_credit
+        self.acknowledgment_speech = state.acknowledgment_speech
+        self.calls = state.calls
         self.id = "live_" + token_urlsafe(18)
-        self.upstream = upstream
+        self.session = session
         self.peer = RTCPeerConnection(media_config())
         self.audio = Playback()
         self.peer.addTrack(self.audio)
@@ -167,9 +156,6 @@ class LiveCall:
             if not self.closed:
                 self.background(self.close("error"))
 
-    async def send(self, event):
-        await self.upstream.send(json.dumps(event))
-
     async def watch_connection(self):
         try:
             await asyncio.wait_for(self.connected.wait(), timeout=24)
@@ -184,7 +170,7 @@ class LiveCall:
                 for frame in resampler.resample(await track.recv()):
                     buffered.extend(frame.to_ndarray().tobytes())
                 if len(buffered) >= SAMPLES * 2:
-                    await self.send({"type": "input_audio_buffer.append", "audio": base64.b64encode(buffered).decode()})
+                    await self.session.append_audio(buffered)
                     buffered.clear()
         except MediaStreamError:
             await self.close()
@@ -219,11 +205,11 @@ class LiveCall:
             task.cancel()
         self.audio.stop()
         try:
-            await asyncio.gather(self.peer.close(), self.upstream.close(), return_exceptions=True)
+            await asyncio.gather(self.peer.close(), self.session.close(), return_exceptions=True)
             await asyncio.gather(*running, return_exceptions=True)
         finally:
-            if calls.get(self.id) is self:
-                del calls[self.id]
+            if self.calls.get(self.id) is self:
+                del self.calls[self.id]
 
 
 def decode_event(message):
@@ -235,25 +221,16 @@ def decode_event(message):
     return None
 
 
-calls = {}
-starting = asyncio.Lock()
-
-
 @asynccontextmanager
 async def lifespan(app):
     try:
         yield
     finally:
-        await asyncio.gather(*(call.close() for call in list(calls.values())))
+        await asyncio.gather(*(call.close() for call in list(app.state.calls.values())))
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-
-
-@app.post("/v1/live/sessions", status_code=201)
 async def create_session(request: Request):
-    if not authorized(request.headers.get("authorization", "")):
-        raise HTTPException(401)
+    state = request.app.state
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 96000:
@@ -266,40 +243,32 @@ async def create_session(request: Request):
     models = {"gpt-live-1", "gpt-live-1.1", "hf-speech-to-speech"}
     if offer.transport.type != "webrtc" or offer.session.model not in models:
         raise HTTPException(400, "Choose a GPT-Live model and WebRTC")
-    async with starting:
-        if calls:
+    async with state.starting:
+        if state.calls:
             raise HTTPException(429, "Another Live call is active")
         call = None
-        upstream = None
+        session = None
         try:
-            upstream_url = getattr(request.app.state, "realtime_url", None) or os.environ["REALTIME_URL"]
-            upstream = await connect(upstream_url, additional_headers={
-                "Authorization": "Bearer " + token("realtime-token"),
-            }, open_timeout=3, close_timeout=2)
-            first = json.loads(await asyncio.wait_for(upstream.recv(), 3))
-            if first.get("type") != "session.created":
-                raise HTTPException(429, "The Realtime service is busy")
-            call = request.app.state.call_type(upstream)
-            calls[call.id] = call
+            session = await state.open_session()
+            call = state.call_type(session, state)
+            state.calls[call.id] = call
             answer = await asyncio.wait_for(call.begin(offer), 13)
-        except (OSError, TimeoutError, WebSocketException, ValueError, HTTPException) as error:
+        except PipelineBusy:
+            raise HTTPException(429, "The Realtime service is busy") from None
+        except (OSError, TimeoutError, ValueError, asyncio.CancelledError) as error:
             if call:
                 await call.close("setup_failed")
-            elif upstream:
-                await upstream.close()
-            if isinstance(error, HTTPException):
+            elif session:
+                await session.close()
+            if isinstance(error, asyncio.CancelledError):
                 raise
             LOG.warning("Live setup failed (%s)", type(error).__name__)
             raise HTTPException(502, "Live setup failed") from None
     return {"session": {"id": call.id}, "transport": {"type": "webrtc", "sdp": answer}}
 
 
-@app.websocket("/v1/live/sessions/{session_id}/attach")
 async def attach(socket: WebSocket, session_id: str):
-    if not authorized(socket.headers.get("authorization", "")):
-        await socket.close(code=1008)
-        return
-    call = calls.get(session_id)
+    call = socket.app.state.calls.get(session_id)
     if not call or call.closed or call.sideband:
         await socket.close(code=1008)
         return
@@ -374,3 +343,16 @@ async def attach(socket: WebSocket, session_id: str):
         await call.close()
         with suppress(RuntimeError, WebSocketDisconnect):
             await socket.close()
+
+
+def create_app(open_session, call_type, acknowledgment_speech, voice_credit):
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.calls = {}
+    app.state.starting = asyncio.Lock()
+    app.state.open_session = open_session
+    app.state.call_type = call_type
+    app.state.acknowledgment_speech = acknowledgment_speech
+    app.state.voice_credit = voice_credit
+    app.add_api_route("/v1/live/sessions", create_session, methods=["POST"], status_code=201)
+    app.add_api_websocket_route("/v1/live/sessions/{session_id}/attach", attach)
+    return app

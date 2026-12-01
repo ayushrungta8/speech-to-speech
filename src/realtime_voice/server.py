@@ -13,6 +13,8 @@ from speech_to_speech.api.openai_realtime import server as engine_server
 from speech_to_speech.config import ConfigurationError, load_config, resolve_config
 from speech_to_speech.configured_runtime import run_configured_command
 
+from .gpt_live_adapter import create_live_app
+
 
 ENDPOINT_BACKENDS = {
     "stt": {"openai", "openai-realtime", "vllm-realtime"},
@@ -48,35 +50,6 @@ class RouteLiveSessions:
         path = scope.get("path", "")
         target = self.live_app if path == "/v1/live/sessions" or path.startswith("/v1/live/sessions/") else self.app
         await target(scope, receive, send)
-
-
-def configure_live(config, key):
-    if __package__:
-        from .gpt_live_adapter import app
-    else:
-        from gpt_live_adapter import app
-
-    listener = config.runtime.get("server", {})
-    host = listener.get("host", "0.0.0.0")
-    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    if ":" in host:
-        host = f"[{host}]"
-    app.state.realtime_url = f"ws://{host}:{listener.get('port', 8765)}/v1/realtime"
-    app.state.credential_overrides = {"live-token": key, "realtime-token": key}
-    app.state.acknowledgment_speech = ()
-    app.state.voice_credit = os.environ.get("SPEECH_ATTRIBUTION")
-    speech = next(iter(config.pipelines.values())).stages["tts"]
-    if speech.backend == "openai":
-        settings = speech.settings
-        model = settings["openai_tts_model"]
-        app.state.acknowledgment_speech = (
-            settings["openai_tts_base_url"].rstrip("/") + "/audio/speech",
-            settings.get("openai_tts_api_key") or "",
-            model,
-            settings.get("openai_tts_voice_override") or settings.get("openai_tts_voice"),
-            settings["openai_tts_sample_rate"],
-        )
-    return app
 
 
 def add_live_routes(app, live_app):
@@ -135,7 +108,6 @@ def serve():
         inference = stages["llm"].settings
         if not inference.get("responses_api_api_key"):
             inference["responses_api_api_key"] = "none"
-        live_app = configure_live(config, key)
     except ConfigurationError as error:
         parser.error(str(error))
 
@@ -143,6 +115,7 @@ def serve():
 
     def create_authenticated_app(*args, **kwargs):
         app = create_app(*args, **kwargs)
+        live_app = create_live_app(app.router, stages["tts"].settings, os.environ.get("SPEECH_ATTRIBUTION"))
         add_live_routes(app, live_app)
         app.add_middleware(RequireRealtimeKey, key=key)
         return app
