@@ -71,6 +71,7 @@ async def main():
     base = sys.argv[1]
     test_openers = "--openers" in sys.argv
     test_background = "--background" in sys.argv
+    test_ack = "--handoff-ack" in sys.argv
     test_brief = test_background or "--brief" in sys.argv
     delegate = test_openers or test_brief or "--delegate" in sys.argv
     if test_openers and os.environ.get("PROBE_WAV"):
@@ -144,6 +145,7 @@ async def main():
 
             async def monitor():
                 nonlocal result_held, asked_followup, recap_start
+                ack_result = None
                 async for raw in socket:
                     event = json.loads(raw)
                     kind = event["type"]
@@ -152,6 +154,14 @@ async def main():
                         print("input", event["delta"], flush=True)
                     if kind == "session.output_transcript.delta":
                         print("output", event["delta"], flush=True)
+                        if ack_result is not None:
+                            topic = os.environ.get("PROBE_ACK_TOPIC", "calendar").lower()
+                            if topic not in event["delta"].lower():
+                                raise AssertionError(f"Handoff acknowledgment did not mention {topic!r}")
+                            print("Handoff acknowledged before the tool result", flush=True)
+                            for command in ack_result:
+                                await socket.send(json.dumps(command))
+                            ack_result = None
                         if test_openers and not task_started:
                             greeting_replied.set()
                         elif test_brief:
@@ -185,7 +195,9 @@ async def main():
                         ] if test_brief else [answer]
                         commands = [{"type": "session.commentary.append",
                                      "delegation_id": event["delegation"]["id"], "content": chunk} for chunk in chunks]
-                        if test_background:
+                        if test_ack:
+                            ack_result = commands
+                        elif test_background:
                             assert result_held is None, "Follow-up was delegated instead of answered"
                             result_held = commands
                             if spoken_results and not asked_followup:

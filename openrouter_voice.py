@@ -6,13 +6,16 @@ import json
 
 import httpx
 
-from luna_subscription import VOICE_TRANSPORT_INSTRUCTIONS, first_sentence
+if __package__:
+    from .luna_subscription import VOICE_TRANSPORT_INSTRUCTIONS, first_sentence
+else:
+    from luna_subscription import VOICE_TRANSPORT_INSTRUCTIONS, first_sentence
 
 class OpenRouterProtocolError(ValueError):
     """Provider response failed validation before any action was taken."""
 
 
-MODEL = "google/gemini-2.5-flash-lite"
+MODEL = "google/gemini-3.1-flash-lite"
 URL = "https://openrouter.ai/api/v1/chat/completions"
 DELEGATE = {
     "type": "function",

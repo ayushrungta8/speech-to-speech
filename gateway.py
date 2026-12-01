@@ -22,8 +22,12 @@ from pydantic import BaseModel, Field, ValidationError
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
-from luna import LunaSession
-from openrouter_voice import OpenRouterProtocolError, OpenRouterSession
+if __package__:
+    from .luna import LunaSession
+    from .openrouter_voice import OpenRouterProtocolError, OpenRouterSession
+else:
+    from luna import LunaSession
+    from openrouter_voice import OpenRouterProtocolError, OpenRouterSession
 
 LOG = logging.getLogger(__name__)
 TIMING = logging.getLogger("uvicorn.error")
@@ -126,6 +130,7 @@ class LiveCall:
             )
         self.model = OpenRouterSession(instructions, model_client) if model_client else LunaSession(instructions)
         self.isla_voice = isla_voice
+        self.voice_credit = WOOF_CREDIT if isla_voice is not None else None
         self.id = "live_" + token_urlsafe(18)
         self.upstream = upstream
         self.peer = RTCPeerConnection(media_config())
@@ -172,10 +177,10 @@ class LiveCall:
             @channel.on("open")
             def opened():
                 channel.send(json.dumps(self.started_event()))
-                if self.isla_voice is not None:
+                if self.voice_credit:
                     channel.send(json.dumps({
                         "type": "session.output_transcript.delta",
-                        "delta": WOOF_CREDIT + "\n",
+                        "delta": self.voice_credit + "\n",
                     }))
 
             @channel.on("message")

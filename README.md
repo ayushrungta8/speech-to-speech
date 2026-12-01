@@ -1,136 +1,110 @@
-# OpenMaus Live
+# OpenMaus Realtime
 
-The gateway owns WebRTC audio and an authenticated WebSocket for call events.
-Hugging Face Realtime runs Parakeet on the GPU. The gateway sends recognized
-turns to the selected voice model and plays replies through one synthesizer
-for the whole call.
+An authenticated, self-hosted voice service with one OpenAI-compatible Realtime
+URL. The default pipeline listens with Parakeet on CUDA, thinks with Gemini
+3.1 Flash-Lite through OpenRouter, and speaks with Woof Isla. It uses the
+Hugging Face Speech-to-Speech engine as a pinned dependency.
 
-A model tool call dispatches work to the application and returns a job receipt.
-The voice model can answer another caller turn while the job runs. The
-application sends the result back with its delegation ID for a spoken update
-in the same session. On the OpenRouter path, caller speech can interrupt an
-in-flight recap. The gateway retries the result at the next pause if it queued
-no recap audio. Application announcements such as approval questions are
-spoken as supplied.
+## Install
 
-Stable Parakeet partials with recognizable words can stop playback before the
-final transcript. VAD onsets and noise markers alone leave playback running.
-
-## GPU service
-
-Use Linux with CUDA and Python 3.12. From the repository root, create a GPU
-environment and install this checkout. The first run may download the
-upstream models. Follow the [upstream setup](../../README.md) for GPU and model
-requirements.
-
-```sh
-python3.12 -m venv .venv-gpu
-.venv-gpu/bin/python -m pip install -e .
-CREDENTIALS_DIRECTORY=/run/credentials/openmaus-gpu \
-  .venv-gpu/bin/python examples/openmaus-live/gpu_api.py serve \
-    --host 127.0.0.1 --port 8765 \
-    --model_name Qwen/Qwen3.5-2B --llm_device cuda --llm_torch_dtype bfloat16 \
-    --llm_gen_max_new_tokens 384 --parakeet_tdt_device cuda \
-    --qwen3_tts_ggml_quantization Q8_0 --enable_realtime_transcription true
-```
-
-Use an address reachable from the gateway on a trusted network if it runs on
-a separate host. Ensure the active environment can load the CUDA and NVIDIA
-libraries it installed. This setup uses the upstream Parakeet progressive
-transcription code with live transcription enabled by default. The flag in
-the command explicitly enables progressive audio release from VAD.
-
-Provision a directory of owner-readable secret files outside the checkout.
-The GPU service reads `realtime-token` for Realtime and `live-audio-token` for
-`POST /lab/live-speech`. The latter endpoint streams 16 kHz PCM for an active
-Realtime session. The GPU service also requires a separate `openmaus-token`
-for OpenMaus-compatible read-aloud paths. Keep credential-bearing requests
-off public networks and out of reverse-proxy access logs. Read-aloud and
-Realtime share the GPU pipeline slots.
-
-## Gateway
-
-From `examples/openmaus-live`, install the gateway in a separate Python 3.12
-environment:
+From this project directory, use Python 3.12 or later in a virtual environment.
+Git is required to install the pinned upstream engine. The default listener
+needs a working CUDA runtime. Set `parakeet_tdt_device: cpu` in a copy of
+`realtime.yaml` if you are trying it without a GPU.
 
 ```sh
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
-export CREDENTIALS_DIRECTORY=/run/credentials/openmaus-gateway
-export REALTIME_URL=ws://127.0.0.1:8765/v1/realtime
-export LIVE_AUDIO_URL=http://127.0.0.1:8765/lab/live-speech
-# Configure one of the model providers below before starting.
-.venv/bin/python -m uvicorn gateway:app --host 127.0.0.1 --port 18766
+. .venv/bin/activate
+python -m pip install .
 ```
 
-The gateway credential directory needs its own client-facing `live-token`
-plus the GPU service's `realtime-token` and `live-audio-token`. Use one gateway
-worker so call state stays in the same process. For clients outside the media
-network, configure an authenticated TURN relay in the optional `ice-servers`
-credential file using an array of WebRTC ICE server objects. Serve the call
-API and event WebSocket over HTTPS/WSS for remote clients.
+## Run
 
-In an OpenMaus client, configure the custom Live Calls base URL
-(e.g. `https://voice.example.com/v1`), model `hf-speech-to-speech`, and the
-gateway's `live-token`. The client creates a call with
-`POST /v1/live/sessions` and attaches its event connection at
-`/v1/live/sessions/{id}/attach`.
+1. Set up an OpenAI-compatible speech endpoint. For Isla, separately obtain the
+   private `underdog_cpu` adapter and the Isla checkpoint. Export
+   `WOOF_ISLA_DIR` to the checkpoint directory and make the adapter importable
+   via `PYTHONPATH`. With Woof, display
+   [Voice by Underdog Woof](https://underdog.ai/woof) in the client.
+2. Create a private credential directory. Generate a unique client key, place
+   your inference provider key in `inference-api-key`, and put the speech
+   server's key in `speech-api-key`. Save keys as plain text in the files with
+   owner-only permissions.
 
-### Voice model provider
+   ```sh
+   install -d -m 700 ./credentials
+   (umask 077; openssl rand -hex 32 > ./credentials/realtime-api-key)
+   export CREDENTIALS_DIRECTORY="$PWD/credentials"
+   ```
 
-- **OpenRouter.** Set `LIVE_MODEL_PROVIDER=openrouter` and provision
-  `openrouter-api-key` in the gateway credential directory. The provider
-  must have access to `google/gemini-2.5-flash-lite` on Google AI Studio.
-- **Luna.** Leave `LIVE_MODEL_PROVIDER` unset and point `LUNA_SOCKET` at the
-  relay's Unix socket. Run `luna_subscription.py` under a signed-in account
-  whose Codex app-server supports `gpt-6-luna`. The relay starts `codex` from
-  `PATH`; set `LUNA_CODEX_BIN` to use a specific executable. The relay expects
-  one inherited listening socket at descriptor 3. For example, run the
-  following in the example directory as the gateway user, with an absolute
-  socket path in a directory writable only by that account:
+3. If hosting Isla with this package, start it in a separate shell. Point
+   `ISLA_API_KEY_FILE` and the Realtime service at the same speech key.
 
-  ```sh
-  export LUNA_SOCKET=/path/to/private/runtime/luna.sock
-  systemd-socket-activate --listen="$LUNA_SOCKET" --setenv=LUNA_CODEX_BIN -- \
-    "$PWD/.venv/bin/python" "$PWD/luna_subscription.py"
-  ```
+   ```sh
+   export ISLA_API_KEY_FILE="$PWD/credentials/speech-api-key"
+   uvicorn openmaus_realtime.isla_api:app --host 127.0.0.1 --port 18769
+   ```
 
-Both providers receive call instructions, transcripts and any bot result
-submitted for speech. Recognition and synthesis run locally.
+4. Load the example settings and start Realtime. Edit `example.env` or export
+   your own settings if your providers or ports differ.
 
-### Optional Woof Isla voice
+   ```sh
+   set -a
+   . ./example.env
+   set +a
+   openmaus-realtime
+   ```
 
-With `WOOF_ISLA_DIR` unset, calls use Qwen3-TTS on the GPU. To use
-[Underdog Woof](https://underdog.ai/woof), obtain the compatible CPU adapter
-and one-voice Isla checkpoint separately from an authorized source. Install
-the adapter so the gateway interpreter can import `underdog_cpu.Isla` (for
-example, add the parent of `underdog_cpu/` to `PYTHONPATH`). The adapter must
-accept the checkpoint directory and return mono 24 kHz floating-point audio
-when called with text. Set `WOOF_ISLA_DIR` to the directory containing
-`config.json`, `model_int8.safetensors`, and `isla.safetensors`. Keep the vendor
-license and notices with the external installation and follow its attribution
-and use terms. The gateway emits the Woof credit for Isla calls. The adapter
-and checkpoint are external to this example.
+The default config ships inside the wheel. To use a modified pipeline, run
+`openmaus-realtime serve -f ./realtime.yaml`. Provider keys can also be supplied
+as `INFERENCE_API_KEY` and `SPEECH_API_KEY`. Keep the client key separate.
 
-## Verification
+## Connect and verify
 
-Run the gateway regression tests from the example directory:
+| Client setting | Local example |
+| --- | --- |
+| API base URL | `http://127.0.0.1:18770/v1` |
+| WebSocket URL | `ws://127.0.0.1:18770/v1/realtime` |
+| Bearer key | Contents of `credentials/realtime-api-key` |
+| Model field | `gpt-realtime` for clients that require a label. The server config selects the actual model. |
+
+Use HTTPS/WSS behind an authenticated endpoint for remote access. The default
+configuration supports one Live session at a time. The client registers and runs
+its own tools, then returns each result using its call ID.
+The official OpenAI Python SDK has been tested over WebSocket. Other voice
+clients need to support a custom Realtime endpoint.
+
+With `espeak-ng` installed, run the smoke test against an idle server:
 
 ```sh
-.venv/bin/python -m unittest discover -v
+openmaus-realtime-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-api-key
 ```
 
-To test the full WebRTC, Realtime, voice-model and synthesis path on your
-installation, install `espeak-ng` and run the probe:
+It checks audio, voice interruption, and a synthetic tool round trip with a
+spoken result. It makes no real bot requests.
 
-```sh
-PROBE_KEY_FILE=/run/credentials/openmaus-gateway/live-token \
-  .venv/bin/python probe.py http://127.0.0.1:18766/v1 --openers --background
-```
+## Swap a backend
 
-The probe supplies synthetic speech and fictional results from the application
-side of the event connection. It checks a greeting, a delegated request, a
-follow-up while the result is withheld, the spoken recap, and a verbatim
-approval prompt. For a single utterance you can use `PROBE_WAV` with a mono
-16-bit PCM WAV file. `PROBE_IP` optionally restricts the local ICE candidate
-address for diagnosing network reachability.
+| Stage | Configuration |
+| --- | --- |
+| Listening | Select the STT block in [realtime.yaml](realtime.yaml). To use a remote listener, configure an [STT endpoint](https://github.com/huggingface/speech-to-speech/blob/654f62608df2b6514608abca88c999cfc1e86749/docs/openai-compatible-stt.md). Streaming partials are needed for early speech confirmation. |
+| Thinking | Change `INFERENCE_BASE_URL` and `INFERENCE_MODEL` for another Chat Completions provider. Adjust reasoning settings in YAML if needed. The model must support tools for bot handoffs. |
+| Speaking | Change `SPEECH_BASE_URL`, `SPEECH_MODEL`, and `SPEECH_VOICE`. Match `openai_tts_sample_rate` to the provider's raw PCM format. |
+
+Restart the service after changing its config. The app keeps the same Realtime
+URL and key.
+
+## OpenMausBot bridge
+
+OpenMausBot's custom Live provider uses the legacy WebRTC call interface.
+Run `uvicorn openmaus_realtime.openmaus_bridge:app` as the compatibility
+bridge. Set `REALTIME_URL` to the standard service's WebSocket URL and
+`BRIDGE_SPEECH_URL` to the Isla `/v1/audio/speech` endpoint for acknowledgments.
+The bridge's credential directory needs `live-token` for OpenMausBot,
+`realtime-token` for Realtime, `speech-token` for Isla, and optional
+`ice-servers` for WebRTC relay configuration. OpenMausBot runs the bot job,
+while Realtime handles speech and inference. The spoken handoff uses Gemini's
+request-specific acknowledgment.
+
+See [legacy setup](LEGACY.md) for the original gateway and GPU read-aloud
+service. This project is licensed under [Apache-2.0](LICENSE). Isla assets are
+distributed separately under their own terms.

@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openmaus-realtime"
+version = "0.1.0"
+description = "An OpenAI-compatible voice service with configurable listening, inference, and speech"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+dependencies = [
+    "speech-to-speech @ git+https://github.com/huggingface/speech-to-speech.git@654f62608df2b6514608abca88c999cfc1e86749",
+    "aiortc>=1.14,<1.16",
+    "anyio>=4,<5",
+    "av>=14",
+    "fastapi>=0.115",
+    "httpx>=0.28,<1",
+    "numpy>=1.26,<2.6",
+    "openai>=3.48,<4",
+    "pydantic>=2,<3",
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "websockets>=14",
+]
+
+[project.scripts]
+openmaus-realtime = "openmaus_realtime.realtime_api:serve"
+openmaus-realtime-probe = "openmaus_realtime.realtime_probe:main"
+
+[tool.setuptools]
+packages = ["openmaus_realtime"]
+package-dir = { openmaus_realtime = "." }
+
+[tool.setuptools.package-data]
+openmaus_realtime = ["realtime.yaml", "example.env"]
