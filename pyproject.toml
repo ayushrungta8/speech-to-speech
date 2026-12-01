@@ -27,11 +27,10 @@ dependencies = [
 
 [project.scripts]
 realtime-voice = "realtime_voice.realtime_api:serve"
-realtime-voice-probe = "realtime_voice.realtime_probe:main"
+realtime-voice-probe = "realtime_voice.probes.realtime:main"
 
-[tool.setuptools]
-packages = ["realtime_voice"]
-package-dir = { realtime_voice = "." }
+[tool.setuptools.packages.find]
+where = ["src"]
 
 [tool.setuptools.package-data]
-realtime_voice = ["realtime.yaml", "example.env"]
+realtime_voice = ["realtime.yaml"]

@@ -1,1 +1,2 @@
-include LICENSE README.md realtime.yaml example.env
+include LICENSE README.md example.env
+include src/realtime_voice/realtime.yaml

@@ -76,7 +76,8 @@ realtime-voice-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-a
 
 Change the matching URL and model in `.env`, then restart Realtime Voice.
 The client-facing URL and key stay the same. To change protocols, edit
-[realtime.yaml](realtime.yaml) and run `realtime-voice -f ./realtime.yaml`.
+[realtime.yaml](src/realtime_voice/realtime.yaml) and pass its path to
+`realtime-voice -f`.
 The router supports the engine's endpoint-backed Realtime, vLLM Realtime,
 and batch transcription adapters, Chat Completions and Responses for
 inference, and OpenAI-compatible speech. Batch transcription gives you
@@ -94,7 +95,9 @@ Licensed under [Apache-2.0](LICENSE).
 
 ## Code map
 
+The Python package lives in [`src/realtime_voice/`](src/realtime_voice).
+
 - `realtime_api.py` loads the backend config, authenticates clients, and serves both APIs.
 - `gpt_live.py` translates GPT-Live call events to and from the Realtime engine.
 - `live_transport.py` owns WebRTC media and the GPT-Live call lifecycle.
-- `realtime_probe.py` and `gpt_live_probe.py` exercise the two call interfaces.
+- `probes/realtime.py` and `probes/gpt_live.py` exercise the two call interfaces.
