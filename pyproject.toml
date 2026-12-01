@@ -26,7 +26,7 @@ dependencies = [
 ]
 
 [project.scripts]
-realtime-voice = "realtime_voice.realtime_api:serve"
+realtime-voice = "realtime_voice.server:serve"
 realtime-voice-probe = "realtime_voice.probes.realtime:main"
 
 [tool.setuptools.packages.find]

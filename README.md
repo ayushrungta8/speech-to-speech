@@ -97,7 +97,7 @@ Licensed under [Apache-2.0](LICENSE).
 
 The Python package lives in [`src/realtime_voice/`](src/realtime_voice).
 
-- `realtime_api.py` loads the backend config, authenticates clients, and serves both APIs.
-- `gpt_live.py` translates GPT-Live call events to and from the Realtime engine.
-- `live_transport.py` owns WebRTC media and the GPT-Live call lifecycle.
+- `server.py` loads the backend config, authenticates clients, and serves both APIs.
+- `gpt_live_adapter.py` translates GPT-Live call events to and from the Realtime engine.
+- `webrtc_calls.py` owns WebRTC media and the GPT-Live call lifecycle.
 - `probes/realtime.py` and `probes/gpt_live.py` exercise the two call interfaces.

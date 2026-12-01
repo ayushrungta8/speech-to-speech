@@ -9,7 +9,7 @@ from secrets import compare_digest
 from starlette.datastructures import Headers
 from starlette.responses import Response
 
-from speech_to_speech.api.openai_realtime import server
+from speech_to_speech.api.openai_realtime import server as engine_server
 from speech_to_speech.config import ConfigurationError, load_config, resolve_config
 from speech_to_speech.configured_runtime import run_configured_command
 
@@ -52,9 +52,9 @@ class RouteLiveSessions:
 
 def configure_live(config, key):
     if __package__:
-        from .gpt_live import app
+        from .gpt_live_adapter import app
     else:
-        from gpt_live import app
+        from gpt_live_adapter import app
 
     listener = config.runtime.get("server", {})
     host = listener.get("host", "0.0.0.0")
@@ -139,7 +139,7 @@ def serve():
     except ConfigurationError as error:
         parser.error(str(error))
 
-    create_app = server.create_app
+    create_app = engine_server.create_app
 
     def create_authenticated_app(*args, **kwargs):
         app = create_app(*args, **kwargs)
@@ -147,11 +147,11 @@ def serve():
         app.add_middleware(RequireRealtimeKey, key=key)
         return app
 
-    server.create_app = create_authenticated_app
+    engine_server.create_app = create_authenticated_app
     try:
         run_configured_command("serve", config)
     finally:
-        server.create_app = create_app
+        engine_server.create_app = create_app
 
 
 if __name__ == "__main__":

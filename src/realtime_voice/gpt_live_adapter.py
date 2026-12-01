@@ -9,14 +9,14 @@ import httpx
 from aiortc import RTCSessionDescription
 
 if __package__:
-    from . import live_transport as gateway
+    from . import webrtc_calls
 else:
-    import live_transport as gateway
+    import webrtc_calls
 
 
-class RealtimeCall(gateway.LiveCall):
+class RealtimeCall(webrtc_calls.LiveCall):
     async def begin(self, offer):
-        self.voice_credit = getattr(gateway.app.state, "voice_credit", None) or os.environ.get("SPEECH_ATTRIBUTION")
+        self.voice_credit = getattr(webrtc_calls.app.state, "voice_credit", None) or os.environ.get("SPEECH_ATTRIBUTION")
         self.response_idle = asyncio.Event()
         self.response_idle.set()
         self.transcript = None
@@ -39,10 +39,10 @@ class RealtimeCall(gateway.LiveCall):
                        "parameters": {"type": "object", "properties": {
                            "acknowledgment": {"type": "string", "description": "One brief spoken line about this request."},
                        }, "required": ["acknowledgment"], "additionalProperties": False}}],
-            "audio": {"input": {"format": {"type": "audio/pcm", "rate": gateway.RATE},
+            "audio": {"input": {"format": {"type": "audio/pcm", "rate": webrtc_calls.RATE},
                                 "transcription": {"model": "whisper-1"},
                                 "turn_detection": {"type": "server_vad", "create_response": True, "interrupt_response": False}},
-                      "output": {"format": {"type": "audio/pcm", "rate": gateway.RATE}}},
+                      "output": {"format": {"type": "audio/pcm", "rate": webrtc_calls.RATE}}},
         }})
         async with asyncio.timeout(5):
             while True:
@@ -69,7 +69,7 @@ class RealtimeCall(gateway.LiveCall):
     async def confirm_caller_speech(self, item_id, text, *, partial):
         if item_id != self.active_input or item_id in self.confirmed_inputs:
             return
-        if not gateway.contains_spoken_word(text):
+        if not webrtc_calls.contains_spoken_word(text):
             return
         self.confirm_speech(item_id, text, partial=partial)
         if self.interrupted_response and self.interrupted_response == self.response_id:
@@ -80,13 +80,13 @@ class RealtimeCall(gateway.LiveCall):
         if generation != self.speech_generation or self.audio_samples or not text:
             return
         try:
-            settings = getattr(gateway.app.state, "acknowledgment_speech", None)
+            settings = getattr(webrtc_calls.app.state, "acknowledgment_speech", None)
             if settings is not None and not settings:
                 return
             url, key, model, voice, rate = settings or (
                 os.environ["BRIDGE_SPEECH_URL"], os.environ.get("SPEECH_API_KEY", ""),
                 os.environ["SPEECH_MODEL"], os.environ["SPEECH_VOICE"],
-                int(os.environ.get("SPEECH_SAMPLE_RATE", str(gateway.RATE))),
+                int(os.environ.get("SPEECH_SAMPLE_RATE", str(webrtc_calls.RATE))),
             )
             async with httpx.AsyncClient(timeout=5) as client:
                 reply = await client.post(
@@ -95,20 +95,20 @@ class RealtimeCall(gateway.LiveCall):
                 )
                 reply.raise_for_status()
         except (httpx.HTTPError, OSError, KeyError) as error:
-            gateway.LOG.warning("Handoff acknowledgment failed (%s)", type(error).__name__)
+            webrtc_calls.LOG.warning("Handoff acknowledgment failed (%s)", type(error).__name__)
             return
         pcm = reply.content
-        if pcm and rate != gateway.RATE:
+        if pcm and rate != webrtc_calls.RATE:
             import numpy as np
             import soxr
 
             samples = np.frombuffer(pcm, dtype="<i2")
-            pcm = soxr.resample(samples, rate, gateway.RATE).astype("<i2", copy=False).tobytes()
+            pcm = soxr.resample(samples, rate, webrtc_calls.RATE).astype("<i2", copy=False).tobytes()
         if generation == self.speech_generation and pcm:
-            start = self.offset() + round(len(self.audio.pcm) * 500 / gateway.RATE)
+            start = self.offset() + round(len(self.audio.pcm) * 500 / webrtc_calls.RATE)
             self.audio.pcm.extend(pcm)
             self.emit({"type": "session.output_transcript.delta", "delta": text + " ",
-                       "start_ms": start, "end_ms": start + round(len(pcm) * 500 / gateway.RATE)})
+                       "start_ms": start, "end_ms": start + round(len(pcm) * 500 / webrtc_calls.RATE)})
 
     def delegate(self, call_id, arguments):
         if not self.transcript or call_id in self.active_tools:
@@ -147,7 +147,7 @@ class RealtimeCall(gateway.LiveCall):
                 await self.confirm_caller_speech(item_id, event.get("delta", ""), partial=True)
             elif kind == "conversation.item.input_audio_transcription.completed":
                 text = event.get("transcript", "").strip()
-                if gateway.contains_spoken_word(text):
+                if webrtc_calls.contains_spoken_word(text):
                     await self.confirm_caller_speech(item_id, text, partial=False)
                     end = max(self.last_voice_end, self.last_voice_start + 1)
                     self.transcript = (text, self.last_voice_start, end)
@@ -166,13 +166,13 @@ class RealtimeCall(gateway.LiveCall):
             elif kind == "response.output_audio.delta":
                 pcm = base64.b64decode(event["delta"])
                 if self.audio_start is None:
-                    self.audio_start = self.offset() + round(len(self.audio.pcm) * 500 / gateway.RATE)
+                    self.audio_start = self.offset() + round(len(self.audio.pcm) * 500 / webrtc_calls.RATE)
                 self.audio_samples += len(pcm) // 2
                 self.audio.pcm.extend(pcm)
             elif kind == "response.output_audio_transcript.done" and self.audio_start is not None:
                 self.emit({"type": "session.output_transcript.delta", "delta": event["transcript"] + " ",
                            "start_ms": self.audio_start,
-                           "end_ms": self.audio_start + max(1, round(self.audio_samples * 1000 / gateway.RATE))})
+                           "end_ms": self.audio_start + max(1, round(self.audio_samples * 1000 / webrtc_calls.RATE))})
             elif kind == "response.function_call_arguments.done" and event.get("name") == "delegate":
                 self.delegate(event["call_id"], event.get("arguments"))
             elif kind == "response.done":
@@ -180,7 +180,7 @@ class RealtimeCall(gateway.LiveCall):
                 self.response_idle.set()
             elif kind == "error":
                 code = event.get("error", {}).get("code") or "upstream_error"
-                gateway.LOG.warning("Realtime bridge error (%s)", code)
+                webrtc_calls.LOG.warning("Realtime bridge error (%s)", code)
                 self.emit({"type": "error", "error": {"code": code}})
         await self.close("upstream_closed")
 
@@ -200,5 +200,5 @@ class RealtimeCall(gateway.LiveCall):
                 await self.respond({"tool_choice": "none", "instructions": "Read this app announcement verbatim: " + content})
 
 
-gateway.app.state.call_type = RealtimeCall
-app = gateway.app
+webrtc_calls.app.state.call_type = RealtimeCall
+app = webrtc_calls.app
