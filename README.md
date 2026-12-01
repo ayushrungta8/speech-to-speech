@@ -75,9 +75,9 @@ realtime-voice-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-a
 ## Swap an endpoint
 
 Change the matching URL and model in `.env`, then restart Realtime Voice.
-The client-facing URL and key stay the same. To change protocols, edit
-[realtime.yaml](src/realtime_voice/realtime.yaml) and pass its path to
-`realtime-voice -f`.
+To change which provider APIs the pipeline uses, copy and edit
+[pipeline.yaml](src/realtime_voice/pipeline.yaml) and pass its path to
+`realtime-voice -f`. Both call interfaces use this config.
 The router supports the engine's endpoint-backed Realtime, vLLM Realtime,
 and batch transcription adapters, Chat Completions and Responses for
 inference, and OpenAI-compatible speech. Batch transcription gives you
@@ -100,5 +100,5 @@ The Python package lives in [`src/realtime_voice/`](src/realtime_voice).
 - `server.py` loads the backend config, authenticates clients, and serves both APIs.
 - `realtime_adapter.py` exposes the native Realtime engine to GPT-Live as an in-process call session. It translates Realtime messages into audio, transcripts, and tool events.
 - `gpt_live_adapter.py` maps those events to GPT-Live and handles delegation and spoken acknowledgments.
-- `webrtc_calls.py` owns GPT-Live WebRTC audio, session setup, and sideband connections.
+- `gpt_live_webrtc.py` owns GPT-Live WebRTC audio, session setup, and sideband connections. The Hugging Face engine serves OpenAI Realtime WebRTC at `/v1/realtime/calls`.
 - `probes/realtime.py` and `probes/gpt_live.py` exercise the two call interfaces.

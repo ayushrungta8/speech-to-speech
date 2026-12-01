@@ -33,4 +33,4 @@ realtime-voice-probe = "realtime_voice.probes.realtime:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-realtime_voice = ["realtime.yaml"]
+realtime_voice = ["pipeline.yaml"]

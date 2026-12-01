@@ -7,11 +7,11 @@ from functools import partial
 import httpx
 from aiortc import RTCSessionDescription
 
-from . import webrtc_calls
+from . import gpt_live_webrtc
 from .realtime_adapter import CallSession
 
 
-class GPTLiveCall(webrtc_calls.LiveCall):
+class GPTLiveCall(gpt_live_webrtc.LiveCall):
     async def begin(self, offer):
         self.response_idle = asyncio.Event()
         self.response_idle.set()
@@ -49,7 +49,7 @@ class GPTLiveCall(webrtc_calls.LiveCall):
     async def confirm_caller_speech(self, item_id, text, *, partial):
         if item_id != self.active_input or item_id in self.confirmed_inputs:
             return
-        if not webrtc_calls.contains_spoken_word(text):
+        if not gpt_live_webrtc.contains_spoken_word(text):
             return
         self.confirm_speech(item_id, text, partial=partial)
         if self.interrupted_response and self.interrupted_response == self.response_id:
@@ -70,20 +70,20 @@ class GPTLiveCall(webrtc_calls.LiveCall):
                 )
                 reply.raise_for_status()
         except (httpx.HTTPError, OSError) as error:
-            webrtc_calls.LOG.warning("Handoff acknowledgment failed (%s)", type(error).__name__)
+            gpt_live_webrtc.LOG.warning("Handoff acknowledgment failed (%s)", type(error).__name__)
             return
         pcm = reply.content
-        if pcm and rate != webrtc_calls.RATE:
+        if pcm and rate != gpt_live_webrtc.RATE:
             import numpy as np
             import soxr
 
             samples = np.frombuffer(pcm, dtype="<i2")
-            pcm = soxr.resample(samples, rate, webrtc_calls.RATE).astype("<i2", copy=False).tobytes()
+            pcm = soxr.resample(samples, rate, gpt_live_webrtc.RATE).astype("<i2", copy=False).tobytes()
         if generation == self.speech_generation and pcm:
-            start = self.offset() + round(len(self.audio.pcm) * 500 / webrtc_calls.RATE)
+            start = self.offset() + round(len(self.audio.pcm) * 500 / gpt_live_webrtc.RATE)
             self.audio.pcm.extend(pcm)
             self.emit({"type": "session.output_transcript.delta", "delta": text + " ",
-                       "start_ms": start, "end_ms": start + round(len(pcm) * 500 / webrtc_calls.RATE)})
+                       "start_ms": start, "end_ms": start + round(len(pcm) * 500 / gpt_live_webrtc.RATE)})
 
     def delegate(self, call_id, arguments):
         if not self.transcript or call_id in self.active_tools:
@@ -121,7 +121,7 @@ class GPTLiveCall(webrtc_calls.LiveCall):
                 await self.confirm_caller_speech(item_id, event.get("delta", ""), partial=True)
             elif kind == "transcript_completed":
                 text = event.get("transcript", "").strip()
-                if webrtc_calls.contains_spoken_word(text):
+                if gpt_live_webrtc.contains_spoken_word(text):
                     await self.confirm_caller_speech(item_id, text, partial=False)
                     end = max(self.last_voice_end, self.last_voice_start + 1)
                     self.transcript = (text, self.last_voice_start, end)
@@ -140,13 +140,13 @@ class GPTLiveCall(webrtc_calls.LiveCall):
             elif kind == "audio":
                 pcm = event["pcm"]
                 if self.audio_start is None:
-                    self.audio_start = self.offset() + round(len(self.audio.pcm) * 500 / webrtc_calls.RATE)
+                    self.audio_start = self.offset() + round(len(self.audio.pcm) * 500 / gpt_live_webrtc.RATE)
                 self.audio_samples += len(pcm) // 2
                 self.audio.pcm.extend(pcm)
             elif kind == "spoken_transcript" and self.audio_start is not None:
                 self.emit({"type": "session.output_transcript.delta", "delta": event["transcript"] + " ",
                            "start_ms": self.audio_start,
-                           "end_ms": self.audio_start + max(1, round(self.audio_samples * 1000 / webrtc_calls.RATE))})
+                           "end_ms": self.audio_start + max(1, round(self.audio_samples * 1000 / gpt_live_webrtc.RATE))})
             elif kind == "tool_call" and event.get("name") == "delegate":
                 self.delegate(event["call_id"], event.get("arguments"))
             elif kind == "response_finished":
@@ -154,7 +154,7 @@ class GPTLiveCall(webrtc_calls.LiveCall):
                 self.response_idle.set()
             elif kind == "error":
                 code = event.get("error", {}).get("code") or "upstream_error"
-                webrtc_calls.LOG.warning("Voice session error (%s)", code)
+                gpt_live_webrtc.LOG.warning("Voice session error (%s)", code)
                 self.emit({"type": "error", "error": {"code": code}})
         await self.close("upstream_closed")
 
@@ -180,4 +180,4 @@ def create_live_app(realtime_router, speech, voice_credit):
         speech.get("openai_tts_voice_override") or speech.get("openai_tts_voice"),
         speech["openai_tts_sample_rate"],
     )
-    return webrtc_calls.create_app(partial(CallSession.open, realtime_router), GPTLiveCall, acknowledgment_speech, voice_credit)
+    return gpt_live_webrtc.create_app(partial(CallSession.open, realtime_router), GPTLiveCall, acknowledgment_speech, voice_credit)

@@ -69,7 +69,7 @@ def add_live_routes(app, live_app):
 def serve():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", choices=("serve",), default="serve")
-    parser.add_argument("-f", "--file", type=Path, default=Path(__file__).with_name("realtime.yaml"))
+    parser.add_argument("-f", "--file", type=Path, default=Path(__file__).with_name("pipeline.yaml"))
     parser.add_argument("--name", help="Pipeline to serve when the file contains multiple definitions")
     args = parser.parse_args()
     directory = os.environ.get("CREDENTIALS_DIRECTORY")
