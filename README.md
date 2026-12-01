@@ -1,4 +1,4 @@
-# OpenMaus Realtime
+# Realtime Voice
 
 An authenticated, self-hosted voice service with one OpenAI-compatible Realtime
 URL. The default pipeline listens with Parakeet on CUDA, thinks with Gemini
@@ -41,7 +41,7 @@ python -m pip install .
 
    ```sh
    export ISLA_API_KEY_FILE="$PWD/credentials/speech-api-key"
-   uvicorn openmaus_realtime.isla_api:app --host 127.0.0.1 --port 18769
+   uvicorn realtime_voice.isla_api:app --host 127.0.0.1 --port 18769
    ```
 
 4. Load the example settings and start Realtime. Edit `example.env` or export
@@ -51,11 +51,11 @@ python -m pip install .
    set -a
    . ./example.env
    set +a
-   openmaus-realtime
+   realtime-voice
    ```
 
 The default config ships inside the wheel. To use a modified pipeline, run
-`openmaus-realtime serve -f ./realtime.yaml`. Provider keys can also be supplied
+`realtime-voice serve -f ./realtime.yaml`. Provider keys can also be supplied
 as `INFERENCE_API_KEY` and `SPEECH_API_KEY`. Keep the client key separate.
 
 ## Connect and verify
@@ -76,7 +76,7 @@ clients need to support a custom Realtime endpoint.
 With `espeak-ng` installed, run the smoke test against an idle server:
 
 ```sh
-openmaus-realtime-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-api-key
+realtime-voice-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-api-key
 ```
 
 It checks audio, voice interruption, and a synthetic tool round trip with a
@@ -96,7 +96,7 @@ URL and key.
 ## OpenMausBot bridge
 
 OpenMausBot's custom Live provider uses the legacy WebRTC call interface.
-Run `uvicorn openmaus_realtime.openmaus_bridge:app` as the compatibility
+Run `uvicorn realtime_voice.openmaus_bridge:app` as the compatibility
 bridge. Set `REALTIME_URL` to the standard service's WebSocket URL and
 `BRIDGE_SPEECH_URL` to the Isla `/v1/audio/speech` endpoint for acknowledgments.
 The bridge's credential directory needs `live-token` for OpenMausBot,
