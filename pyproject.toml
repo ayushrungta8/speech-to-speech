@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "realtime-voice"
-version = "0.2.0"
-description = "An OpenAI-compatible voice service with configurable listening, inference, and speech"
+version = "0.3.0"
+description = "An OpenAI-compatible voice router for your transcription, inference, and speech endpoints"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"

@@ -9,14 +9,14 @@ import httpx
 from aiortc import RTCSessionDescription
 
 if __package__:
-    from . import gateway
+    from . import live_transport as gateway
 else:
-    import gateway
+    import live_transport as gateway
 
 
 class RealtimeCall(gateway.LiveCall):
     async def begin(self, offer):
-        self.voice_credit = getattr(gateway.app.state, "voice_credit", gateway.WOOF_CREDIT)
+        self.voice_credit = getattr(gateway.app.state, "voice_credit", None) or os.environ.get("SPEECH_ATTRIBUTION")
         self.response_idle = asyncio.Event()
         self.response_idle.set()
         self.transcript = None
@@ -84,7 +84,9 @@ class RealtimeCall(gateway.LiveCall):
             if settings is not None and not settings:
                 return
             url, key, model, voice, rate = settings or (
-                os.environ["BRIDGE_SPEECH_URL"], gateway.token("speech-token"), "woof-isla", "isla", gateway.RATE,
+                os.environ["BRIDGE_SPEECH_URL"], os.environ.get("SPEECH_API_KEY", ""),
+                os.environ["SPEECH_MODEL"], os.environ["SPEECH_VOICE"],
+                int(os.environ.get("SPEECH_SAMPLE_RATE", str(gateway.RATE))),
             )
             async with httpx.AsyncClient(timeout=5) as client:
                 reply = await client.post(
@@ -198,6 +200,5 @@ class RealtimeCall(gateway.LiveCall):
                 await self.respond({"tool_choice": "none", "instructions": "Read this app announcement verbatim: " + content})
 
 
-gateway.LiveCall = RealtimeCall
+gateway.app.state.call_type = RealtimeCall
 app = gateway.app
-app.state.bridge_only = True

@@ -12,12 +12,13 @@ blocks:
     settings:
       min_confident_speech_ms: 192
       barge_in_min_confident_speech_ms: 160
-      enable_realtime_transcription: true
-  parakeet:
+  transcription:
     kind: stt
-    backend: parakeet-tdt
+    backend: openai-realtime
     settings:
-      parakeet_tdt_device: cuda
+      openai_realtime_stt_base_url: {env: STT_BASE_URL}
+      openai_realtime_stt_api_key: {env: STT_API_KEY}
+      openai_realtime_stt_model: {env: STT_MODEL}
   inference:
     kind: llm
     backend: chat-completions
@@ -25,7 +26,8 @@ blocks:
       responses_api_base_url: {env: INFERENCE_BASE_URL}
       responses_api_api_key: {env: INFERENCE_API_KEY}
       model_name: {env: INFERENCE_MODEL}
-      responses_api_reasoning_effort: minimal
+      responses_api_reasoning_effort: ""
+      responses_api_disable_thinking: false
       stream_batch_sentences: 1
   speech:
     kind: tts
@@ -35,9 +37,10 @@ blocks:
       openai_tts_api_key: {env: SPEECH_API_KEY}
       openai_tts_model: {env: SPEECH_MODEL}
       openai_tts_voice_override: {env: SPEECH_VOICE}
-      openai_tts_sample_rate: 24000
+      openai_tts_sample_rate: {env: SPEECH_SAMPLE_RATE}
       openai_tts_response_format: pcm
 
 pipelines:
   live:
-    stages: {vad: vad, stt: parakeet, llm: inference, tts: speech}
+    options: {device: cpu}
+    stages: {vad: vad, stt: transcription, llm: inference, tts: speech}

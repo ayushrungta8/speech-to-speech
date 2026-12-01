@@ -1,5 +1,7 @@
 # Legacy gateway and GPU read-aloud
 
+The historical scripts referenced here live in `legacy/`. These instructions apply to the old deployment, not the Realtime Voice quick start.
+
 ## OpenMaus-specific call gateway
 
 For OpenMausBot clients using the custom `/v1/live/sessions` interface,
@@ -36,7 +38,7 @@ requirements.
 python3.12 -m venv .venv-gpu
 .venv-gpu/bin/python -m pip install -e .
 CREDENTIALS_DIRECTORY=/run/credentials/openmaus-gpu \
-  .venv-gpu/bin/python examples/openmaus-live/gpu_api.py serve \
+  .venv-gpu/bin/python examples/openmaus-live/legacy/gpu_api.py serve \
     --host 127.0.0.1 --port 8765 \
     --model_name Qwen/Qwen3.5-2B --llm_device cuda --llm_torch_dtype bfloat16 \
     --llm_gen_max_new_tokens 384 --parakeet_tdt_device cuda \
@@ -59,7 +61,7 @@ Realtime share the GPU pipeline slots.
 
 ## Gateway
 
-From `examples/openmaus-live`, install the gateway in a separate Python 3.12
+From `legacy/`, install the gateway in a separate Python 3.12
 environment:
 
 ```sh
@@ -134,7 +136,7 @@ installation, install `espeak-ng` and run the probe:
 
 ```sh
 PROBE_KEY_FILE=/run/credentials/openmaus-gateway/live-token \
-  .venv/bin/python probe.py http://127.0.0.1:18766/v1 --openers --background
+  .venv/bin/python ../probe.py http://127.0.0.1:18766/v1 --openers --background
 ```
 
 The probe supplies synthetic speech and fictional results from the application

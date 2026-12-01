@@ -14,6 +14,13 @@ from speech_to_speech.config import ConfigurationError, load_config, resolve_con
 from speech_to_speech.configured_runtime import run_configured_command
 
 
+ENDPOINT_BACKENDS = {
+    "stt": {"openai", "openai-realtime", "vllm-realtime"},
+    "llm": {"chat-completions", "responses-api"},
+    "tts": {"openai"},
+}
+
+
 class RequireRealtimeKey:
     def __init__(self, app, key: str):
         self.app = app
@@ -57,7 +64,7 @@ def configure_live(config, key):
     app.state.realtime_url = f"ws://{host}:{listener.get('port', 8765)}/v1/realtime"
     app.state.credential_overrides = {"live-token": key, "realtime-token": key}
     app.state.acknowledgment_speech = ()
-    app.state.voice_credit = None
+    app.state.voice_credit = os.environ.get("SPEECH_ATTRIBUTION")
     speech = next(iter(config.pipelines.values())).stages["tts"]
     if speech.backend == "openai":
         settings = speech.settings
@@ -69,12 +76,6 @@ def configure_live(config, key):
             settings.get("openai_tts_voice_override") or settings.get("openai_tts_voice"),
             settings["openai_tts_sample_rate"],
         )
-        if model == "woof-isla":
-            if __package__:
-                from .gateway import WOOF_CREDIT
-            else:
-                from gateway import WOOF_CREDIT
-            app.state.voice_credit = WOOF_CREDIT
     return app
 
 
@@ -110,15 +111,30 @@ def serve():
         parser.error("The Realtime API key is empty.")
 
     # The provider key stays separate from the key handed to Realtime clients.
-    for filename, variable in (("inference-api-key", "INFERENCE_API_KEY"), ("speech-api-key", "SPEECH_API_KEY")):
+    for filename, variable in (
+        ("stt-api-key", "STT_API_KEY"), ("inference-api-key", "INFERENCE_API_KEY"), ("speech-api-key", "SPEECH_API_KEY"),
+    ):
         path = credentials / filename
         if path.is_file():
             os.environ[variable] = path.read_text().strip()
+        else:
+            os.environ.setdefault(variable, "")
+    os.environ.setdefault("REALTIME_HOST", "127.0.0.1")
+    os.environ.setdefault("REALTIME_PORT", "18770")
+    os.environ.setdefault("SPEECH_SAMPLE_RATE", "24000")
 
     try:
         config = resolve_config(load_config(args.file), names=[args.name] if args.name else None, include_client=False)
         if len(config.pipelines) != 1:
             parser.error("Select one pipeline with --name.")
+        stages = next(iter(config.pipelines.values())).stages
+        for kind, supported in ENDPOINT_BACKENDS.items():
+            if stages[kind].backend not in supported:
+                parser.error(f"{kind.upper()} must use an endpoint backend: {', '.join(sorted(supported))}.")
+        # The inference SDK requires a nonempty value even for unauthenticated servers.
+        inference = stages["llm"].settings
+        if not inference.get("responses_api_api_key"):
+            inference["responses_api_api_key"] = "none"
         live_app = configure_live(config, key)
     except ConfigurationError as error:
         parser.error(str(error))

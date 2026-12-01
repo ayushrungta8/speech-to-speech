@@ -1,118 +1,94 @@
 # Realtime Voice
 
-An authenticated, self-hosted voice service. One base URL serves both
-OpenAI Realtime and the GPT-Live WebRTC call interface used by OpenMausBot.
-The default pipeline listens with Parakeet on CUDA, thinks with Gemini
-3.1 Flash-Lite through OpenRouter, and speaks with Woof Isla. It uses the
-Hugging Face Speech-to-Speech engine as a pinned dependency.
+Run one voice server in front of **your transcription, inference, and speech
+endpoints**. Realtime Voice handles audio sessions, turn-taking, interruptions,
+and tool round trips. You choose where the models run, which providers to use,
+and which model IDs to send. The backend endpoints can be local or hosted.
 
-## Install
+## Quick start
 
-From this project directory, use Python 3.12 or later in a virtual environment.
-Git is required to install the pinned upstream engine. The default listener
-needs a working CUDA runtime. Set `parakeet_tdt_device: cpu` in a copy of
-`realtime.yaml` if you are trying it without a GPU.
+Use Python 3.12 or later and Git. Have the three endpoints running before you
+start the router.
 
 ```sh
 python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
+cp example.env .env
 ```
 
-## Run
+Edit `.env` to match your endpoints.
 
-1. Set up an OpenAI-compatible speech endpoint. For Isla, separately obtain the
-   private `underdog_cpu` adapter and the Isla checkpoint. Export
-   `WOOF_ISLA_DIR` to the checkpoint directory and make the adapter importable
-   via `PYTHONPATH`. With Woof, display
-   [Voice by Underdog Woof](https://underdog.ai/woof) in the client.
-2. Create a private credential directory. Generate a unique client key, place
-   your inference provider key in `inference-api-key`, and put the speech
-   server's key in `speech-api-key`. Save keys as plain text in the files with
-   owner-only permissions.
+| Stage | What the default config expects | Settings |
+| --- | --- | --- |
+| Transcription | OpenAI Realtime transcription WebSocket with partial and final transcripts | `STT_BASE_URL`, `STT_MODEL` |
+| Inference | OpenAI-compatible Chat Completions with streaming and tool calls | `INFERENCE_BASE_URL`, `INFERENCE_MODEL` |
+| Speech | OpenAI-compatible speech synthesis returning raw mono PCM16 | `SPEECH_BASE_URL`, `SPEECH_MODEL`, `SPEECH_VOICE`, `SPEECH_SAMPLE_RATE` |
 
-   ```sh
-   install -d -m 700 ./credentials
-   (umask 077; openssl rand -hex 32 > ./credentials/realtime-api-key)
-   export CREDENTIALS_DIRECTORY="$PWD/credentials"
-   ```
+Provide base URLs up to `/v1`. For example, the inference base URL is
+`http://127.0.0.1:8102/v1` if its Chat Completions endpoint is
+`http://127.0.0.1:8102/v1/chat/completions`.
 
-3. If hosting Isla with this package, start it in a separate shell. Point
-   `ISLA_API_KEY_FILE` and the Realtime service at the same speech key.
+Create a private client key. If a backend requires authentication, write its
+key to `stt-api-key`, `inference-api-key`, or `speech-api-key` in the same
+directory with owner-only permissions. You can instead export
+`STT_API_KEY`, `INFERENCE_API_KEY`, or `SPEECH_API_KEY`.
+Without an inference key, the upstream SDK sends `Bearer none` as a placeholder
+for local servers that do not enforce authentication.
 
-   ```sh
-   export ISLA_API_KEY_FILE="$PWD/credentials/speech-api-key"
-   uvicorn realtime_voice.isla_api:app --host 127.0.0.1 --port 18769
-   ```
+```sh
+install -d -m 700 ./credentials
+(umask 077; openssl rand -hex 32 > ./credentials/realtime-api-key)
+export CREDENTIALS_DIRECTORY="$PWD/credentials"
+set -a
+. ./.env
+set +a
+realtime-voice
+```
 
-4. Load the example settings and start Realtime. Edit `example.env` or export
-   your own settings if your providers or ports differ.
+The default listener is `127.0.0.1:18770`. Set `REALTIME_HOST` and
+`REALTIME_PORT` to change it. Serve remote clients over HTTPS/WSS.
 
-   ```sh
-   set -a
-   . ./example.env
-   set +a
-   realtime-voice
-   ```
+## Connect a client
 
-The default config ships inside the wheel. To use a modified pipeline, run
-`realtime-voice serve -f ./realtime.yaml`. Provider keys can also be supplied
-as `INFERENCE_API_KEY` and `SPEECH_API_KEY`. Keep the client key separate.
+Both interfaces share **one base URL, one client key, and one pipeline**. The
+default configuration handles one call at a time.
 
-## Connect and verify
+| Client | Route | Model label |
+| --- | --- | --- |
+| OpenAI Realtime | `ws://127.0.0.1:18770/v1/realtime` | `gpt-realtime` |
+| GPT-Live WebRTC, including OpenMausBot Custom | `POST http://127.0.0.1:18770/v1/live/sessions` | `gpt-live-1` |
 
-| Client setting | Local example |
-| --- | --- |
-| API base URL for either interface | `http://127.0.0.1:18770/v1` |
-| Realtime WebSocket | `ws://127.0.0.1:18770/v1/realtime` |
-| GPT-Live WebRTC setup | `POST http://127.0.0.1:18770/v1/live/sessions` |
-| Bearer key | Contents of `credentials/realtime-api-key` |
-| Model field | `gpt-realtime` for Realtime clients, `gpt-live-1` for GPT-Live. The server config selects the actual model. |
+Use the contents of `credentials/realtime-api-key` as the Bearer key.
+For OpenMausBot, set the Custom base URL to `http://127.0.0.1:18770/v1` if
+OpenMausBot runs on the same machine. For WebRTC across networks, make media
+candidates reachable or supply a TURN relay in `credentials/ice-servers` as
+a JSON array of ICE server objects.
 
-Use HTTPS/WSS behind an authenticated endpoint for remote access. The default
-configuration supports one Live session at a time. The client registers and runs
-its own tools, then returns each result using its call ID.
-The official OpenAI Python SDK has been tested over Realtime WebSocket. The
-GPT-Live route serves WebRTC setup and sideband events for OpenMausBot.
-
-With `espeak-ng` installed, run the smoke test against an idle server:
+Clients execute tool calls and send results back using the call ID. To smoke
+test Realtime with synthetic audio and a fake tool, install `espeak-ng` and run:
 
 ```sh
 realtime-voice-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-api-key
 ```
 
-It checks audio, voice interruption, and a synthetic tool round trip with a
-spoken result. It makes no real bot requests.
+## Swap an endpoint
 
-## Swap a backend
+Change the matching URL and model in `.env`, then restart Realtime Voice.
+The client-facing URL and key stay the same. To change protocols, edit
+[realtime.yaml](realtime.yaml) and run `realtime-voice -f ./realtime.yaml`.
+The router supports the engine's endpoint-backed Realtime, vLLM Realtime,
+and batch transcription adapters, Chat Completions and Responses for
+inference, and OpenAI-compatible speech. Batch transcription gives you
+fewer live cues for interruptions than streaming transcription.
 
-| Stage | Configuration |
-| --- | --- |
-| Listening | Select the STT block in [realtime.yaml](realtime.yaml). To use a remote listener, configure an [STT endpoint](https://github.com/huggingface/speech-to-speech/blob/654f62608df2b6514608abca88c999cfc1e86749/docs/openai-compatible-stt.md). Streaming partials are needed for early speech confirmation. |
-| Thinking | Change `INFERENCE_BASE_URL` and `INFERENCE_MODEL` for another Chat Completions provider. Adjust reasoning settings in YAML if needed. The model must support tools for bot handoffs. |
-| Speaking | Change `SPEECH_BASE_URL`, `SPEECH_MODEL`, and `SPEECH_VOICE`. Match `openai_tts_sample_rate` to the provider's raw PCM format. |
+If a voice provider requires credit, set `SPEECH_ATTRIBUTION` to its
+attribution text. The GPT-Live adapter includes it at call setup.
 
-Restart the service after changing its config. The app keeps the same Realtime
-URL and key.
+Realtime Voice keeps speech detection and turn timing on the CPU. It does
+not load your transcription, inference, or speech models. The pinned
+Hugging Face engine still brings PyTorch and other dependencies at install
+time. The old model-hosting setup is documented separately in [LEGACY.md](LEGACY.md)
+and is outside the installable package.
 
-## OpenMausBot bridge
-
-In OpenMausBot, select **Custom** in Call settings and use the same API base
-URL and key above with model `gpt-live-1`. If the browser connects from another
-network, give the service reachable WebRTC candidates or put TURN relay
-credentials in `credentials/ice-servers` as a JSON array of ICE server
-objects. Realtime and GPT-Live share the same configured session capacity.
-
-If the WebRTC relay needs to run on a separate host, launch
-`uvicorn realtime_voice.openmaus_bridge:app` there. Set `REALTIME_URL` to
-the standard service's WebSocket URL and
-`BRIDGE_SPEECH_URL` to the Isla `/v1/audio/speech` endpoint for acknowledgments.
-The bridge's credential directory needs `live-token` for OpenMausBot,
-`realtime-token` for Realtime, `speech-token` for Isla, and optional
-`ice-servers` for WebRTC relay configuration. OpenMausBot runs the bot job,
-while Realtime handles speech and inference. The spoken handoff uses Gemini's
-request-specific acknowledgment.
-
-See [legacy setup](LEGACY.md) for the original gateway and GPU read-aloud
-service. This project is licensed under [Apache-2.0](LICENSE). Isla assets are
-distributed separately under their own terms.
+Licensed under [Apache-2.0](LICENSE).
