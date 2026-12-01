@@ -52,9 +52,9 @@ class RouteLiveSessions:
 
 def configure_live(config, key):
     if __package__:
-        from .openmaus_bridge import app
+        from .gpt_live import app
     else:
-        from openmaus_bridge import app
+        from gpt_live import app
 
     listener = config.runtime.get("server", {})
     host = listener.get("host", "0.0.0.0")

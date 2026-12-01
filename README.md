@@ -91,3 +91,10 @@ Hugging Face engine still brings PyTorch and other dependencies at install
 time.
 
 Licensed under [Apache-2.0](LICENSE).
+
+## Code map
+
+- `realtime_api.py` loads the backend config, authenticates clients, and serves both APIs.
+- `gpt_live.py` translates GPT-Live call events to and from the Realtime engine.
+- `live_transport.py` owns WebRTC media and the GPT-Live call lifecycle.
+- `realtime_probe.py` and `gpt_live_probe.py` exercise the two call interfaces.
