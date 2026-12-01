@@ -16,7 +16,7 @@ else:
 
 class RealtimeCall(gateway.LiveCall):
     async def begin(self, offer):
-        self.voice_credit = gateway.WOOF_CREDIT
+        self.voice_credit = getattr(gateway.app.state, "voice_credit", gateway.WOOF_CREDIT)
         self.response_idle = asyncio.Event()
         self.response_idle.set()
         self.transcript = None
@@ -80,21 +80,33 @@ class RealtimeCall(gateway.LiveCall):
         if generation != self.speech_generation or self.audio_samples or not text:
             return
         try:
+            settings = getattr(gateway.app.state, "acknowledgment_speech", None)
+            if settings is not None and not settings:
+                return
+            url, key, model, voice, rate = settings or (
+                os.environ["BRIDGE_SPEECH_URL"], gateway.token("speech-token"), "woof-isla", "isla", gateway.RATE,
+            )
             async with httpx.AsyncClient(timeout=5) as client:
                 reply = await client.post(
-                    os.environ["BRIDGE_SPEECH_URL"],
-                    headers={"Authorization": "Bearer " + gateway.token("speech-token")},
-                    json={"model": "woof-isla", "voice": "isla", "input": text, "response_format": "pcm"},
+                    url, headers={"Authorization": "Bearer " + key} if key else {},
+                    json={"model": model, "voice": voice, "input": text, "response_format": "pcm"},
                 )
                 reply.raise_for_status()
         except (httpx.HTTPError, OSError, KeyError) as error:
             gateway.LOG.warning("Handoff acknowledgment failed (%s)", type(error).__name__)
             return
-        if generation == self.speech_generation and reply.content:
+        pcm = reply.content
+        if pcm and rate != gateway.RATE:
+            import numpy as np
+            import soxr
+
+            samples = np.frombuffer(pcm, dtype="<i2")
+            pcm = soxr.resample(samples, rate, gateway.RATE).astype("<i2", copy=False).tobytes()
+        if generation == self.speech_generation and pcm:
             start = self.offset() + round(len(self.audio.pcm) * 500 / gateway.RATE)
-            self.audio.pcm.extend(reply.content)
+            self.audio.pcm.extend(pcm)
             self.emit({"type": "session.output_transcript.delta", "delta": text + " ",
-                       "start_ms": start, "end_ms": start + round(len(reply.content) * 500 / gateway.RATE)})
+                       "start_ms": start, "end_ms": start + round(len(pcm) * 500 / gateway.RATE)})
 
     def delegate(self, call_id, arguments):
         if not self.transcript or call_id in self.active_tools:
@@ -188,3 +200,4 @@ class RealtimeCall(gateway.LiveCall):
 
 gateway.LiveCall = RealtimeCall
 app = gateway.app
+app.state.bridge_only = True

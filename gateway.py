@@ -83,6 +83,8 @@ class Start(BaseModel):
 
 
 def token(name: str) -> str:
+    if name in getattr(app.state, "credential_overrides", {}):
+        return app.state.credential_overrides[name]
     return (Path(os.environ["CREDENTIALS_DIRECTORY"]) / name).read_text().strip()
 
 
@@ -549,6 +551,14 @@ starting = asyncio.Lock()
 
 @asynccontextmanager
 async def lifespan(app):
+    if getattr(app.state, "bridge_only", False):
+        app.state.isla_voice = None
+        app.state.voice_model_client = None
+        try:
+            yield
+        finally:
+            await asyncio.gather(*(call.close() for call in list(calls.values())))
+        return
     isla_dir = os.environ.get("WOOF_ISLA_DIR")
     isla_voice = IslaVoice(isla_dir) if isla_dir else None
     app.state.isla_voice = isla_voice
@@ -576,7 +586,10 @@ async def create_session(request: Request):
         offer = Start.model_validate_json(body)
     except ValidationError:
         raise HTTPException(400, "Invalid Live request") from None
-    if offer.transport.type != "webrtc" or offer.session.model != "hf-speech-to-speech":
+    models = {"hf-speech-to-speech"}
+    if getattr(request.app.state, "bridge_only", False):
+        models.update(("gpt-live-1", "gpt-live-1.1"))
+    if offer.transport.type != "webrtc" or offer.session.model not in models:
         raise HTTPException(400, "Choose model hf-speech-to-speech and WebRTC")
     async with starting:
         if calls:
@@ -584,7 +597,8 @@ async def create_session(request: Request):
         call = None
         upstream = None
         try:
-            upstream = await connect(os.environ["REALTIME_URL"], additional_headers={
+            upstream_url = getattr(request.app.state, "realtime_url", None) or os.environ["REALTIME_URL"]
+            upstream = await connect(upstream_url, additional_headers={
                 "Authorization": "Bearer " + token("realtime-token"),
             }, open_timeout=3, close_timeout=2)
             first = json.loads(await asyncio.wait_for(upstream.recv(), 3))

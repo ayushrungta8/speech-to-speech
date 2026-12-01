@@ -1,7 +1,8 @@
 # Realtime Voice
 
-An authenticated, self-hosted voice service with one OpenAI-compatible Realtime
-URL. The default pipeline listens with Parakeet on CUDA, thinks with Gemini
+An authenticated, self-hosted voice service. One base URL serves both
+OpenAI Realtime and the GPT-Live WebRTC call interface used by OpenMausBot.
+The default pipeline listens with Parakeet on CUDA, thinks with Gemini
 3.1 Flash-Lite through OpenRouter, and speaks with Woof Isla. It uses the
 Hugging Face Speech-to-Speech engine as a pinned dependency.
 
@@ -62,16 +63,17 @@ as `INFERENCE_API_KEY` and `SPEECH_API_KEY`. Keep the client key separate.
 
 | Client setting | Local example |
 | --- | --- |
-| API base URL | `http://127.0.0.1:18770/v1` |
-| WebSocket URL | `ws://127.0.0.1:18770/v1/realtime` |
+| API base URL for either interface | `http://127.0.0.1:18770/v1` |
+| Realtime WebSocket | `ws://127.0.0.1:18770/v1/realtime` |
+| GPT-Live WebRTC setup | `POST http://127.0.0.1:18770/v1/live/sessions` |
 | Bearer key | Contents of `credentials/realtime-api-key` |
-| Model field | `gpt-realtime` for clients that require a label. The server config selects the actual model. |
+| Model field | `gpt-realtime` for Realtime clients, `gpt-live-1` for GPT-Live. The server config selects the actual model. |
 
 Use HTTPS/WSS behind an authenticated endpoint for remote access. The default
 configuration supports one Live session at a time. The client registers and runs
 its own tools, then returns each result using its call ID.
-The official OpenAI Python SDK has been tested over WebSocket. Other voice
-clients need to support a custom Realtime endpoint.
+The official OpenAI Python SDK has been tested over Realtime WebSocket. The
+GPT-Live route serves WebRTC setup and sideband events for OpenMausBot.
 
 With `espeak-ng` installed, run the smoke test against an idle server:
 
@@ -95,9 +97,15 @@ URL and key.
 
 ## OpenMausBot bridge
 
-OpenMausBot's custom Live provider uses the legacy WebRTC call interface.
-Run `uvicorn realtime_voice.openmaus_bridge:app` as the compatibility
-bridge. Set `REALTIME_URL` to the standard service's WebSocket URL and
+In OpenMausBot, select **Custom** in Call settings and use the same API base
+URL and key above with model `gpt-live-1`. If the browser connects from another
+network, give the service reachable WebRTC candidates or put TURN relay
+credentials in `credentials/ice-servers` as a JSON array of ICE server
+objects. Realtime and GPT-Live share the same configured session capacity.
+
+If the WebRTC relay needs to run on a separate host, launch
+`uvicorn realtime_voice.openmaus_bridge:app` there. Set `REALTIME_URL` to
+the standard service's WebSocket URL and
 `BRIDGE_SPEECH_URL` to the Isla `/v1/audio/speech` endpoint for acknowledgments.
 The bridge's credential directory needs `live-token` for OpenMausBot,
 `realtime-token` for Realtime, `speech-token` for Isla, and optional

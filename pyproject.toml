@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "realtime-voice"
-version = "0.1.0"
+version = "0.2.0"
 description = "An OpenAI-compatible voice service with configurable listening, inference, and speech"
 readme = "README.md"
 requires-python = ">=3.12"

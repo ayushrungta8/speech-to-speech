@@ -1,7 +1,8 @@
-"""Require a client credential for the standard Realtime service."""
+"""Serve the Realtime and GPT-Live interfaces on one listener."""
 
+import argparse
 import os
-import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from secrets import compare_digest
 
@@ -9,7 +10,8 @@ from starlette.datastructures import Headers
 from starlette.responses import Response
 
 from speech_to_speech.api.openai_realtime import server
-from speech_to_speech.cli import main
+from speech_to_speech.config import ConfigurationError, load_config, resolve_config
+from speech_to_speech.configured_runtime import run_configured_command
 
 
 class RequireRealtimeKey:
@@ -30,13 +32,82 @@ class RequireRealtimeKey:
         await self.app(scope, receive, send)
 
 
+class RouteLiveSessions:
+    def __init__(self, app, live_app):
+        self.app = app
+        self.live_app = live_app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        target = self.live_app if path == "/v1/live/sessions" or path.startswith("/v1/live/sessions/") else self.app
+        await target(scope, receive, send)
+
+
+def configure_live(config, key):
+    if __package__:
+        from .openmaus_bridge import app
+    else:
+        from openmaus_bridge import app
+
+    listener = config.runtime.get("server", {})
+    host = listener.get("host", "0.0.0.0")
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    if ":" in host:
+        host = f"[{host}]"
+    app.state.realtime_url = f"ws://{host}:{listener.get('port', 8765)}/v1/realtime"
+    app.state.credential_overrides = {"live-token": key, "realtime-token": key}
+    app.state.acknowledgment_speech = ()
+    app.state.voice_credit = None
+    speech = next(iter(config.pipelines.values())).stages["tts"]
+    if speech.backend == "openai":
+        settings = speech.settings
+        model = settings["openai_tts_model"]
+        app.state.acknowledgment_speech = (
+            settings["openai_tts_base_url"].rstrip("/") + "/audio/speech",
+            settings.get("openai_tts_api_key") or "",
+            model,
+            settings.get("openai_tts_voice_override") or settings.get("openai_tts_voice"),
+            settings["openai_tts_sample_rate"],
+        )
+        if model == "woof-isla":
+            if __package__:
+                from .gateway import WOOF_CREDIT
+            else:
+                from gateway import WOOF_CREDIT
+            app.state.voice_credit = WOOF_CREDIT
+    return app
+
+
+def add_live_routes(app, live_app):
+    engine_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def lifespan(application):
+        async with AsyncExitStack() as stack:
+            state = await stack.enter_async_context(engine_lifespan(application))
+            await stack.enter_async_context(live_app.router.lifespan_context(live_app))
+            yield state
+
+    app.router.lifespan_context = lifespan
+    app.add_middleware(RouteLiveSessions, live_app=live_app)
+
+
 def serve():
-    if len(sys.argv) == 1:
-        sys.argv.extend(["serve", "-f", str(Path(__file__).with_name("realtime.yaml"))])
-    credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    key = (credentials / "realtime-api-key").read_text().strip()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", choices=("serve",), default="serve")
+    parser.add_argument("-f", "--file", type=Path, default=Path(__file__).with_name("realtime.yaml"))
+    parser.add_argument("--name", help="Pipeline to serve when the file contains multiple definitions")
+    args = parser.parse_args()
+    directory = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not directory:
+        parser.error("Set CREDENTIALS_DIRECTORY to the directory containing realtime-api-key.")
+    credentials = Path(directory)
+    try:
+        key = (credentials / "realtime-api-key").read_text().strip()
+    except OSError:
+        parser.error("Could not read realtime-api-key from CREDENTIALS_DIRECTORY.")
     if not key:
-        raise ValueError("The Realtime API key is empty")
+        parser.error("The Realtime API key is empty.")
 
     # The provider key stays separate from the key handed to Realtime clients.
     for filename, variable in (("inference-api-key", "INFERENCE_API_KEY"), ("speech-api-key", "SPEECH_API_KEY")):
@@ -44,15 +115,27 @@ def serve():
         if path.is_file():
             os.environ[variable] = path.read_text().strip()
 
+    try:
+        config = resolve_config(load_config(args.file), names=[args.name] if args.name else None, include_client=False)
+        if len(config.pipelines) != 1:
+            parser.error("Select one pipeline with --name.")
+        live_app = configure_live(config, key)
+    except ConfigurationError as error:
+        parser.error(str(error))
+
     create_app = server.create_app
 
     def create_authenticated_app(*args, **kwargs):
         app = create_app(*args, **kwargs)
+        add_live_routes(app, live_app)
         app.add_middleware(RequireRealtimeKey, key=key)
         return app
 
     server.create_app = create_authenticated_app
-    main()
+    try:
+        run_configured_command("serve", config)
+    finally:
+        server.create_app = create_app
 
 
 if __name__ == "__main__":
