@@ -57,13 +57,27 @@ default configuration handles one call at a time.
 | Client | Route | Model label |
 | --- | --- | --- |
 | OpenAI Realtime | `ws://127.0.0.1:18770/v1/realtime` | `gpt-realtime` |
-| GPT-Live WebRTC, including OpenMausBot Custom | `POST http://127.0.0.1:18770/v1/live/sessions` | `gpt-live-1` |
+| Gemini Live | `ws://127.0.0.1:18770/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | `models/realtime-voice` |
 
 Use the contents of `credentials/realtime-api-key` as the Bearer key.
-For OpenMausBot, set the Custom base URL to `http://127.0.0.1:18770/v1` if
-OpenMausBot runs on the same machine. For WebRTC across networks, make media
-candidates reachable or supply a TURN relay in `credentials/ice-servers` as
-a JSON array of ICE server objects.
+The Gemini route also accepts `x-goog-api-key` or the `key` query parameter.
+OpenMausBot’s Gemini flow uses `POST /v1beta/auth_tokens` and the
+`BidiGenerateContentConstrained` WebSocket with a single-use token.
+Use WSS for remote access. Both interfaces carry audio on the WebSocket.
+
+On Gemini Live, send a `setup` message first and wait for `setupComplete`:
+
+```json
+{"setup":{"model":"models/realtime-voice","generationConfig":{"responseModalities":["AUDIO"]},"inputAudioTranscription":{},"outputAudioTranscription":{}}}
+```
+
+Send mono signed PCM16 as base64 in
+`realtimeInput.audio` with `mimeType: "audio/pcm;rate=16000"`.
+Audio comes back in `serverContent.modelTurn.parts[].inlineData` as mono
+PCM16 at 24 kHz. The configured pipeline selects the actual model and voice.
+The adapter supports audio and text turns, transcription, and function calls.
+The pipeline detects speech automatically. Manual activity detection, video,
+Google's hosted tools, and session resumption are outside this adapter's scope.
 
 Clients execute tool calls and send results back using the call ID. To smoke
 test Realtime with synthetic audio and a fake tool, install `espeak-ng` and run:
@@ -83,9 +97,6 @@ and batch transcription adapters, Chat Completions and Responses for
 inference, and OpenAI-compatible speech. Batch transcription gives you
 fewer live cues for interruptions than streaming transcription.
 
-If a voice provider requires credit, set `SPEECH_ATTRIBUTION` to its
-attribution text. The GPT-Live adapter includes it at call setup.
-
 Realtime Voice keeps speech detection and turn timing on the CPU. Your
 endpoints load the transcription, inference, and speech models. The pinned
 Hugging Face engine still brings PyTorch and other dependencies at install
@@ -98,7 +109,6 @@ Licensed under [Apache-2.0](LICENSE).
 The Python package lives in [`src/realtime_voice/`](src/realtime_voice).
 
 - `server.py` loads the backend config, authenticates clients, and serves both APIs.
-- `realtime_adapter.py` exposes the native Realtime engine to GPT-Live as an in-process call session. It translates Realtime messages into audio, transcripts, and tool events.
-- `gpt_live_adapter.py` maps those events to GPT-Live and handles delegation and spoken acknowledgments.
-- `gpt_live_webrtc.py` owns GPT-Live WebRTC audio, session setup, and sideband connections. The Hugging Face engine serves OpenAI Realtime WebRTC at `/v1/realtime/calls`.
-- `probes/realtime.py` and `probes/gpt_live.py` exercise the two call interfaces.
+- `realtime_adapter.py` opens an in-process session with the shared Realtime engine.
+- `gemini_live.py` translates Gemini Live WebSocket messages to and from that session.
+- `probes/realtime.py` exercises the OpenAI Realtime WebSocket.

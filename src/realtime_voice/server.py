@@ -1,19 +1,14 @@
-"""Serve the Realtime and GPT-Live interfaces on one listener."""
+"""Serve the OpenAI Realtime and Gemini Live interfaces on one listener."""
 
 import argparse
 import os
-from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from secrets import compare_digest
 
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.responses import Response
 
-from speech_to_speech.api.openai_realtime import server as engine_server
-from speech_to_speech.config import ConfigurationError, load_config, resolve_config
-from speech_to_speech.configured_runtime import run_configured_command
-
-from .gpt_live_adapter import create_live_app
+from .gemini_live import CONSTRAINED_PATH, GEMINI_PATH, TOKEN_PATH, add_gemini_route
 
 
 ENDPOINT_BACKENDS = {
@@ -31,7 +26,18 @@ class RequireRealtimeKey:
     async def __call__(self, scope, receive, send):
         kind = scope["type"]
         if kind in {"http", "websocket"}:
-            supplied = Headers(scope=scope).get("authorization", "").encode("latin-1")
+            if kind == "websocket" and scope["path"] == CONSTRAINED_PATH:
+                # The constrained route validates and consumes its one-use token.
+                await self.app(scope, receive, send)
+                return
+            headers = Headers(scope=scope)
+            supplied = headers.get("authorization", "").encode("latin-1")
+            if not supplied and scope["path"] in {GEMINI_PATH, TOKEN_PATH}:
+                key = headers.get("x-goog-api-key")
+                if not key and kind == "websocket":
+                    key = QueryParams(scope["query_string"]).get("key")
+                if key:
+                    supplied = ("Bearer " + key).encode("utf-8")
             if not compare_digest(supplied, self.authorization):
                 if kind == "websocket":
                     await send({"type": "websocket.close", "code": 1008})
@@ -41,32 +47,11 @@ class RequireRealtimeKey:
         await self.app(scope, receive, send)
 
 
-class RouteLiveSessions:
-    def __init__(self, app, live_app):
-        self.app = app
-        self.live_app = live_app
-
-    async def __call__(self, scope, receive, send):
-        path = scope.get("path", "")
-        target = self.live_app if path == "/v1/live/sessions" or path.startswith("/v1/live/sessions/") else self.app
-        await target(scope, receive, send)
-
-
-def add_live_routes(app, live_app):
-    engine_lifespan = app.router.lifespan_context
-
-    @asynccontextmanager
-    async def lifespan(application):
-        async with AsyncExitStack() as stack:
-            state = await stack.enter_async_context(engine_lifespan(application))
-            await stack.enter_async_context(live_app.router.lifespan_context(live_app))
-            yield state
-
-    app.router.lifespan_context = lifespan
-    app.add_middleware(RouteLiveSessions, live_app=live_app)
-
-
 def serve():
+    from speech_to_speech.api.openai_realtime import server as engine_server
+    from speech_to_speech.config import ConfigurationError, load_config, resolve_config
+    from speech_to_speech.configured_runtime import run_configured_command
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", choices=("serve",), default="serve")
     parser.add_argument("-f", "--file", type=Path, default=Path(__file__).with_name("pipeline.yaml"))
@@ -115,8 +100,9 @@ def serve():
 
     def create_authenticated_app(*args, **kwargs):
         app = create_app(*args, **kwargs)
-        live_app = create_live_app(app.router, stages["tts"].settings, os.environ.get("SPEECH_ATTRIBUTION"))
-        add_live_routes(app, live_app)
+        app.router.routes[:] = [route for route in app.router.routes
+                                if not getattr(route, "path", "").startswith("/v1/realtime/calls")]
+        add_gemini_route(app)
         app.add_middleware(RequireRealtimeKey, key=key)
         return app
 

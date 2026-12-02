@@ -1,0 +1,112 @@
+import base64
+import json
+
+import pytest
+from fastapi import FastAPI, WebSocket
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from realtime_voice.gemini_live import GEMINI_PATH, add_gemini_route
+
+
+def pipeline_app(*, tools=True):
+    app = FastAPI()
+    commands = []
+
+    @app.websocket("/v1/realtime")
+    async def engine(socket: WebSocket):
+        await socket.accept()
+        await socket.send_json({"type": "session.created"})
+        try:
+            while True:
+                command = await socket.receive_json()
+                commands.append(command)
+                kind = command["type"]
+                if kind == "session.update":
+                    await socket.send_json({"type": "session.updated"})
+                elif kind == "response.create":
+                    await socket.send_json({"type": "response.created", "response": {"id": "r1"}})
+                    if tools and not any(c.get("item", {}).get("type") == "function_call_output" for c in commands):
+                        await socket.send_json({"type": "response.function_call_arguments.done",
+                                                "call_id": "weather-1", "name": "weather", "arguments": "{}"})
+                    else:
+                        await socket.send_json({"type": "response.output_audio.delta", "delta": "AQACAA=="})
+                    await socket.send_json({"type": "response.done"})
+        except WebSocketDisconnect:
+            pass
+
+    add_gemini_route(app)
+    return app, commands
+
+
+def test_gemini_pcm_and_tool_round_trip():
+    app, commands = pipeline_app()
+    setup = {"setup": {
+        "model": "models/realtime-voice",
+        "systemInstruction": {"parts": [{"text": "Be brief."}]},
+        "tools": [{"functionDeclarations": [{"name": "weather", "parameters": {"type": "OBJECT"}}]}],
+    }}
+
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as socket:
+        socket.send_bytes(json.dumps(setup).encode())
+        assert socket.receive_json() == {"setupComplete": {}}
+        pcm = base64.b64encode(b"\x01\x00" * 1600).decode()
+        socket.send_json({"realtimeInput": {"audio": {"data": pcm, "mimeType": "audio/pcm;rate=16000"}}})
+        socket.send_json({"realtimeInput": {"audioStreamEnd": True}})
+        socket.send_json({"clientContent": {"turnComplete": True}})
+        assert socket.receive_json() == {"toolCall": {"functionCalls": [
+            {"id": "weather-1", "name": "weather", "args": {}},
+        ]}}
+        socket.send_json({"toolResponse": {"functionResponses": [
+            {"id": "weather-1", "name": "weather", "response": {"temperature": 25}},
+        ]}})
+        assert socket.receive_json() == {"serverContent": {"modelTurn": {"role": "model", "parts": [
+            {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AQACAA=="}},
+        ]}}}
+        assert socket.receive_json() == {"serverContent": {"turnComplete": True}}
+
+    assert commands[0]["session"]["instructions"] == "Be brief."
+    assert commands[0]["session"]["tools"][0]["parameters"] == {"type": "object"}
+    assert commands[0]["session"]["audio"]["input"]["turn_detection"]["type"] == "server_vad"
+    assert sum(len(base64.b64decode(c["audio"])) for c in commands if c["type"] == "input_audio_buffer.append") == 4800 + 48000
+    assert [json.loads(c["item"]["output"]) for c in commands if c.get("item", {}).get("call_id")] == [{"temperature": 25}]
+
+
+def test_gemini_requires_setup_first():
+    app, commands = pipeline_app()
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as socket:
+        socket.send_json({"realtimeInput": {"text": "Hello"}})
+        with pytest.raises(WebSocketDisconnect) as error:
+            socket.receive_json()
+        assert error.value.code == 1008
+    assert not commands
+
+
+def test_openmaus_token_is_authenticated_locked_and_single_use():
+    from datetime import UTC, datetime, timedelta
+
+    from realtime_voice.gemini_live import CONSTRAINED_PATH, TOKEN_PATH
+    from realtime_voice.server import RequireRealtimeKey
+
+    app, commands = pipeline_app()
+    app.add_middleware(RequireRealtimeKey, key="test-key")
+    expires = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+    request = {
+        "uses": 1, "expireTime": expires, "newSessionExpireTime": expires,
+        "bidiGenerateContentSetup": {
+            "model": "models/realtime-voice", "systemInstruction": {"parts": [{"text": "Locked."}]},
+        },
+    }
+    with TestClient(app) as client:
+        assert client.post(TOKEN_PATH, json=request).status_code == 401
+        reply = client.post(TOKEN_PATH, json=request, headers={"x-goog-api-key": "test-key"})
+        assert reply.status_code == 200
+        query = {"access_token": reply.json()["name"]}
+        with client.websocket_connect(CONSTRAINED_PATH, params=query) as socket:
+            socket.send_json({"setup": {"model": "models/realtime-voice",
+                                        "systemInstruction": {"parts": [{"text": "Override."}]}}})
+            assert socket.receive_json() == {"setupComplete": {}}
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(CONSTRAINED_PATH, params=query):
+                pytest.fail("A consumed token opened a second connection")
+    assert commands[0]["session"]["instructions"] == "Locked."

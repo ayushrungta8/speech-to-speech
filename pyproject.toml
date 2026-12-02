@@ -5,14 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "realtime-voice"
 version = "0.3.0"
-description = "An OpenAI-compatible voice router for your transcription, inference, and speech endpoints"
+description = "A Gemini Live and OpenAI Realtime voice router for your transcription, inference, and speech endpoints"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
     "speech-to-speech @ git+https://github.com/huggingface/speech-to-speech.git@654f62608df2b6514608abca88c999cfc1e86749",
-    "aiortc>=1.14,<1.16",
     "anyio>=4,<5",
     "av>=14",
     "fastapi>=0.115",

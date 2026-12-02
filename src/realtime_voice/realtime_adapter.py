@@ -18,6 +18,8 @@ CALL_EVENTS = {
     "response.output_audio.delta": "audio",
     "response.output_audio_transcript.done": "spoken_transcript",
     "response.function_call_arguments.done": "tool_call",
+    "response.output_audio_transcript.delta": "output_transcript_delta",
+    "response.output_text.delta": "text_delta",
     "response.done": "response_finished",
     "error": "error",
 }
@@ -88,13 +90,14 @@ class CallSession:
         except BrokenResourceError as error:
             raise OSError("Call session closed") from error
 
-    async def configure(self, instructions, tools, history):
+    async def configure(self, instructions, tools, *, modality, transcribe):
         await self._send("session.update", session={
             "type": "realtime", "instructions": instructions,
-            "output_modalities": ["audio"], "tool_choice": "auto", "tools": tools,
+            "output_modalities": [modality], "tool_choice": "auto", "tools": tools,
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": PCM_RATE},
-                                "transcription": {"model": "whisper-1"},
-                                "turn_detection": {"type": "server_vad", "create_response": True, "interrupt_response": False}},
+                                "transcription": {"model": "whisper-1"} if transcribe else None,
+                                "turn_detection": {"type": "server_vad", "create_response": True,
+                                                   "interrupt_response": False}},
                       "output": {"format": {"type": "audio/pcm", "rate": PCM_RATE}}},
         })
         async with asyncio.timeout(5):
@@ -105,18 +108,20 @@ class CallSession:
                     raise ValueError("Realtime rejected call settings")
             else:
                 raise OSError("Call session closed during setup")
-        for item in history:
-            if item.get("type") == "message" and item.get("role") in {"user", "assistant"}:
-                await self._send("conversation.item.create", item=item)
+    async def add_text(self, role, text):
+        await self._send("conversation.item.create", item={
+            "type": "message", "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
+        })
+
+    async def respond(self):
+        await self._send("response.create")
 
     async def append_audio(self, pcm):
         await self._send("input_audio_buffer.append", audio=base64.b64encode(pcm).decode())
 
     async def cancel_response(self):
         await self._send("response.cancel")
-
-    async def speak(self, instructions):
-        await self._send("response.create", response={"tool_choice": "none", "instructions": instructions})
 
     async def submit_tool_result(self, call_id, output):
         await self._send("conversation.item.create", item={
