@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
@@ -50,6 +51,9 @@ class GeminiSession:
         if self.modality not in {"AUDIO", "TEXT"}:
             raise ValueError("Only AUDIO or TEXT response modality is supported")
         self.active_response = False
+        self.response_requested = False
+        self.client_turns = deque()
+        self.client_turn_ready = asyncio.Event()
         self.interrupted = False
         self.pending_tools = set()
         self.delegated_request = False
@@ -122,18 +126,39 @@ class GeminiSession:
             self.interrupted = True
             await self.session.cancel_response()
 
+    def queue_client_turn(self, turns, complete):
+        if len(self.client_turns) >= 64:
+            raise ValueError("Too many queued Gemini Live turns")
+        self.client_turns.append((turns, complete))
+        self.client_turn_ready.set()
+
+    async def send_client_turns(self):
+        while True:
+            await self.client_turn_ready.wait()
+            self.client_turn_ready.clear()
+            # Reserve the next response before response.created comes back.
+            while self.client_turns and not (self.active_response or self.response_requested):
+                turns, complete = self.client_turns.popleft()
+                for role, text in turns:
+                    if role == "user" and text.strip() and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
+                        self.delegated_request = False
+                    await self.session.add_text(role, text)
+                if complete:
+                    if self.active_response:
+                        self.client_turns.appendleft(([], True))
+                        break
+                    self.response_requested = True
+                    await self.session.respond()
+
     async def receive(self, message, websocket):
         kind, value = next(iter(message.items()))
         if kind == "clientContent":
-            for turn in value.get("turns", []):
-                role = {"user": "user", "model": "assistant"}[turn.get("role", "user")]
-                text = text_parts(turn)
-                if text:
-                    if role == "user" and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
-                        self.delegated_request = False
-                    await self.session.add_text(role, text)
-            if value.get("turnComplete", False):
-                await self.session.respond()
+            turns = [
+                ({"user": "user", "model": "assistant"}[turn.get("role", "user")], text)
+                for turn in value.get("turns", [])
+                if (text := text_parts(turn))
+            ]
+            self.queue_client_turn(turns, value.get("turnComplete", False))
         elif kind == "realtimeInput":
             if "audio" in value:
                 await self.audio(value["audio"])
@@ -142,10 +167,7 @@ class GeminiSession:
                     await self.audio(blob)
             elif "text" in value:
                 text = value["text"]
-                if text.strip() and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
-                    self.delegated_request = False
-                await self.session.add_text("user", text)
-                await self.session.respond()
+                self.queue_client_turn([("user", text)], True)
             elif value.get("audioStreamEnd"):
                 if self.input_rate is not None:
                     await self.flush_audio()
@@ -166,12 +188,12 @@ class GeminiSession:
                 self.working_receipt = (
                     len(responses) == 1 and isinstance(receipt, dict) and receipt.get("result") == OPENMAUS_WORKING
                 )
-                if self.active_response:
+                if self.active_response or self.response_requested:
                     self.resume_after_tools = True
                 elif self.working_receipt and self.response_had_audio:
                     await websocket.send_json({"serverContent": {"turnComplete": True}})
                 else:
-                    await self.session.respond()
+                    self.queue_client_turn([], True)
         else:
             raise ValueError("Unsupported Gemini Live message")
 
@@ -182,6 +204,7 @@ class GeminiSession:
             if kind == "speech_started":
                 await self.interrupt()
             elif kind == "response_started":
+                self.response_requested = False
                 self.active_response = True
                 self.response_had_audio = False
                 self.interrupted = False
@@ -232,13 +255,15 @@ class GeminiSession:
                     if self.working_receipt and self.response_had_audio:
                         content["turnComplete"] = True
                     else:
-                        await self.session.respond()
+                        self.queue_client_turn([], True)
                 elif not self.pending_tools:
                     content["turnComplete"] = True
             elif kind == "error":
                 raise OSError("Voice pipeline rejected the Live request")
             if content:
                 await websocket.send_json({"serverContent": content})
+            if kind == "response_finished":
+                self.client_turn_ready.set()
 
 
 async def read_message(websocket):
@@ -305,7 +330,11 @@ def add_gemini_route(app):
                 while True:
                     await bridge.receive(await read_message(websocket), websocket)
 
-            tasks = {asyncio.create_task(consume()), asyncio.create_task(bridge.send_events(websocket))}
+            tasks = {
+                asyncio.create_task(consume()),
+                asyncio.create_task(bridge.send_events(websocket)),
+                asyncio.create_task(bridge.send_client_turns()),
+            }
             remaining = (locked[1] - datetime.now(UTC)).total_seconds() if locked else None
             done, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if not done:

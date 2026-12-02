@@ -113,3 +113,61 @@ def test_openmaus_token_is_authenticated_locked_and_single_use():
             with client.websocket_connect(CONSTRAINED_PATH, params=query):
                 pytest.fail("A consumed token opened a second connection")
     assert commands[0]["session"]["instructions"] == "Locked."
+
+
+def test_burst_of_bot_reply_chunks_waits_for_previous_response():
+    import asyncio
+
+    from realtime_voice.gemini_live import GeminiSession
+
+    class SpeechSession:
+        def __init__(self):
+            self.commands = []
+            self.responses = asyncio.Queue()
+
+        async def add_text(self, role, text):
+            self.commands.append((role, text))
+
+        async def respond(self):
+            self.commands.append("respond")
+            self.responses.put_nowait(None)
+
+        async def events(self):
+            for text in ("First", "Second"):
+                await self.responses.get()
+                yield {"type": "response_started"}
+                assert self.commands[-2:] == [("user", f"[OpenMausBot] {text}"), "respond"]
+                assert self.responses.empty()
+                yield {"type": "response_finished"}
+
+    class Socket:
+        def __init__(self):
+            self.events = []
+
+        async def send_json(self, event):
+            self.events.append(event)
+
+    async def exercise():
+        speech, socket = SpeechSession(), Socket()
+        bridge = GeminiSession(speech, {})
+        for text in ("[OpenMausBot] First", "[OpenMausBot] Second"):
+            await bridge.receive({"clientContent": {
+                "turns": [{"role": "user", "parts": [{"text": text}]}], "turnComplete": True,
+            }}, socket)
+        worker = asyncio.create_task(bridge.send_client_turns())
+        try:
+            async with asyncio.timeout(1):
+                await bridge.send_events(socket)
+                assert socket.events == [{"serverContent": {"turnComplete": True}}] * 2
+                await bridge.receive({"realtimeInput": {"text": "Follow-up"}}, socket)
+                await speech.responses.get()
+                assert speech.commands == [
+                    ("user", "[OpenMausBot] First"), "respond",
+                    ("user", "[OpenMausBot] Second"), "respond",
+                    ("user", "Follow-up"), "respond",
+                ]
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(exercise())
