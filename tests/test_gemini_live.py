@@ -65,7 +65,10 @@ def test_gemini_pcm_and_tool_round_trip():
         ]}}}
         assert socket.receive_json() == {"serverContent": {"turnComplete": True}}
 
-    assert commands[0]["session"]["instructions"] == "Be brief."
+    instructions = commands[0]["session"]["instructions"]
+    assert instructions.startswith("Be brief.\n\n")
+    assert "Use your own words, vary them naturally" in instructions
+    assert "without repeating the acknowledgment" in instructions
     assert commands[0]["session"]["tools"][0]["parameters"] == {"type": "object"}
     assert commands[0]["session"]["audio"]["input"]["turn_detection"]["type"] == "server_vad"
     assert sum(len(base64.b64decode(c["audio"])) for c in commands if c["type"] == "input_audio_buffer.append") == 4800 + 48000

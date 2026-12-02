@@ -17,6 +17,8 @@ from .realtime_adapter import PCM_RATE, CallSession, PipelineBusy
 GEMINI_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 CONSTRAINED_PATH = GEMINI_PATH + "Constrained"
 TOKEN_PATH = "/v1beta/auth_tokens"
+OPENMAUS_UPDATE_PREFIX = "[OpenMausBot]"
+OPENMAUS_WORKING = "You are working on the request now. Nothing is done until the result comes back; do not guess it."
 
 
 def text_parts(content):
@@ -50,7 +52,10 @@ class GeminiSession:
         self.active_response = False
         self.interrupted = False
         self.pending_tools = set()
+        self.delegated_request = False
         self.resume_after_tools = False
+        self.working_receipt = False
+        self.response_had_audio = False
         self.transcribed_items = {}
         self.input_rate = None
         self.resampler = None
@@ -64,8 +69,19 @@ class GeminiSession:
             for tool in setup.get("tools", []) for declaration in tool["functionDeclarations"]
         ]
         instruction = setup.get("systemInstruction", {})
+        instruction = instruction if isinstance(instruction, str) else text_parts(instruction)
+        if self.modality == "AUDIO" and tools:
+            instruction += (
+                "\n\nFor the first tool call on each new user request, your response must contain both "
+                "one short spoken sentence about the specific thing you are about to check or do, and the tool call. Write the sentence first "
+                "as normal assistant text, then call the tool in the same response without waiting "
+                "for the user. Use your own words, vary them naturally, and avoid promising success. "
+                "Never send the initial tool call by itself. "
+                "For tool results and further calls for the same request, continue without repeating "
+                "the acknowledgment."
+            )
         await self.session.configure(
-            instruction if isinstance(instruction, str) else text_parts(instruction),
+            instruction,
             tools, modality=self.modality.lower(), transcribe=self.input_transcription,
         )
 
@@ -106,13 +122,15 @@ class GeminiSession:
             self.interrupted = True
             await self.session.cancel_response()
 
-    async def receive(self, message):
+    async def receive(self, message, websocket):
         kind, value = next(iter(message.items()))
         if kind == "clientContent":
             for turn in value.get("turns", []):
                 role = {"user": "user", "model": "assistant"}[turn.get("role", "user")]
                 text = text_parts(turn)
                 if text:
+                    if role == "user" and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
+                        self.delegated_request = False
                     await self.session.add_text(role, text)
             if value.get("turnComplete", False):
                 await self.session.respond()
@@ -123,7 +141,10 @@ class GeminiSession:
                 for blob in value["mediaChunks"]:
                     await self.audio(blob)
             elif "text" in value:
-                await self.session.add_text("user", value["text"])
+                text = value["text"]
+                if text.strip() and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
+                    self.delegated_request = False
+                await self.session.add_text("user", text)
                 await self.session.respond()
             elif value.get("audioStreamEnd"):
                 if self.input_rate is not None:
@@ -140,10 +161,17 @@ class GeminiSession:
             for response in responses:
                 await self.session.submit_tool_result(response["id"], json.dumps(response["response"]))
             self.pending_tools.difference_update(ids)
-            if not self.pending_tools and not self.active_response:
-                await self.session.respond()
-            elif not self.pending_tools:
-                self.resume_after_tools = True
+            if not self.pending_tools:
+                receipt = responses[0]["response"]
+                self.working_receipt = (
+                    len(responses) == 1 and isinstance(receipt, dict) and receipt.get("result") == OPENMAUS_WORKING
+                )
+                if self.active_response:
+                    self.resume_after_tools = True
+                elif self.working_receipt and self.response_had_audio:
+                    await websocket.send_json({"serverContent": {"turnComplete": True}})
+                else:
+                    await self.session.respond()
         else:
             raise ValueError("Unsupported Gemini Live message")
 
@@ -155,8 +183,10 @@ class GeminiSession:
                 await self.interrupt()
             elif kind == "response_started":
                 self.active_response = True
+                self.response_had_audio = False
                 self.interrupted = False
             elif kind == "audio" and not self.interrupted:
+                self.response_had_audio = True
                 content["modelTurn"] = {"role": "model", "parts": [{"inlineData": {
                     "mimeType": f"audio/pcm;rate={PCM_RATE}", "data": base64.b64encode(event["pcm"]).decode("ascii"),
                 }}]}
@@ -167,6 +197,8 @@ class GeminiSession:
                 self.transcribed_items[item] = self.transcribed_items.get(item, "") + event["delta"]
                 content["inputTranscription"] = {"text": event["delta"]}
             elif kind == "transcript_completed" and self.input_transcription:
+                if event.get("transcript", "").strip():
+                    self.delegated_request = False
                 item = event.get("item_id")
                 partial = self.transcribed_items.pop(item, "")
                 final = event.get("transcript", "")
@@ -178,6 +210,15 @@ class GeminiSession:
                 content["outputTranscription"] = {"text": event["delta"]}
             elif kind == "tool_call" and not self.interrupted:
                 call_id = event["call_id"]
+                if event["name"] == "delegate":
+                    if self.delegated_request:
+                        # Close the model's tool item locally without starting another
+                        # model response. OpenMaus will send the original bot result.
+                        await self.session.submit_tool_result(
+                            call_id, json.dumps({"status": "already_forwarded"})
+                        )
+                        continue
+                    self.delegated_request = True
                 self.pending_tools.add(call_id)
                 await websocket.send_json({"toolCall": {"functionCalls": [{
                     "id": call_id, "name": event["name"], "args": json.loads(event["arguments"]),
@@ -188,7 +229,10 @@ class GeminiSession:
                     content["interrupted"] = True
                 if self.resume_after_tools:
                     self.resume_after_tools = False
-                    await self.session.respond()
+                    if self.working_receipt and self.response_had_audio:
+                        content["turnComplete"] = True
+                    else:
+                        await self.session.respond()
                 elif not self.pending_tools:
                     content["turnComplete"] = True
             elif kind == "error":
@@ -259,7 +303,7 @@ def add_gemini_route(app):
 
             async def consume():
                 while True:
-                    await bridge.receive(await read_message(websocket))
+                    await bridge.receive(await read_message(websocket), websocket)
 
             tasks = {asyncio.create_task(consume()), asyncio.create_task(bridge.send_events(websocket))}
             remaining = (locked[1] - datetime.now(UTC)).total_seconds() if locked else None
