@@ -9,7 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 from realtime_voice.gemini_live import GEMINI_PATH, add_gemini_route
 
 
-def pipeline_app(*, tools=True):
+def pipeline_app(*, tools=True, transcripts=()):
     app = FastAPI()
     commands = []
 
@@ -26,6 +26,8 @@ def pipeline_app(*, tools=True):
                     await socket.send_json({"type": "session.updated"})
                 elif kind == "response.create":
                     await socket.send_json({"type": "response.created", "response": {"id": "r1"}})
+                    for event in transcripts:
+                        await socket.send_json(event)
                     if tools and not any(c.get("item", {}).get("type") == "function_call_output" for c in commands):
                         await socket.send_json({"type": "response.function_call_arguments.done",
                                                 "call_id": "weather-1", "name": "weather", "arguments": "{}"})
@@ -73,6 +75,22 @@ def test_gemini_pcm_and_tool_round_trip():
     assert commands[0]["session"]["audio"]["input"]["turn_detection"]["type"] == "server_vad"
     assert sum(len(base64.b64decode(c["audio"])) for c in commands if c["type"] == "input_audio_buffer.append") == 4800 + 48000
     assert [json.loads(c["item"]["output"]) for c in commands if c.get("item", {}).get("call_id")] == [{"temperature": 25}]
+
+
+@pytest.mark.parametrize("final", ["To mota-moti check the fees.", "Toh mota-moti check the fees."])
+def test_gemini_sends_final_input_transcript_before_tool_call(final):
+    app, _ = pipeline_app(transcripts=[
+        {"type": "conversation.item.input_audio_transcription.delta", "item_id": "i1", "delta": "To mota"},
+        {"type": "conversation.item.input_audio_transcription.completed", "item_id": "i1", "transcript": final},
+    ])
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as socket:
+        socket.send_json({"setup": {"model": "models/realtime-voice", "inputAudioTranscription": {}}})
+        assert socket.receive_json() == {"setupComplete": {}}
+        socket.send_json({"clientContent": {"turnComplete": True}})
+        assert socket.receive_json() == {"serverContent": {"inputTranscription": {"text": final}}}
+        assert socket.receive_json() == {"toolCall": {"functionCalls": [
+            {"id": "weather-1", "name": "weather", "args": {}},
+        ]}}
 
 
 def test_gemini_requires_setup_first():

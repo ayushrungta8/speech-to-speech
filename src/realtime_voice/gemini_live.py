@@ -60,7 +60,6 @@ class GeminiSession:
         self.resume_after_tools = False
         self.working_receipt = False
         self.response_had_audio = False
-        self.transcribed_items = {}
         self.input_rate = None
         self.resampler = None
 
@@ -215,20 +214,13 @@ class GeminiSession:
                 }}]}
             elif kind == "text_delta" and not self.interrupted:
                 content["modelTurn"] = {"role": "model", "parts": [{"text": event["delta"]}]}
-            elif kind == "transcript_delta" and self.input_transcription:
-                item = event.get("item_id")
-                self.transcribed_items[item] = self.transcribed_items.get(item, "") + event["delta"]
-                content["inputTranscription"] = {"text": event["delta"]}
             elif kind == "transcript_completed" and self.input_transcription:
-                if event.get("transcript", "").strip():
-                    self.delegated_request = False
-                item = event.get("item_id")
-                partial = self.transcribed_items.pop(item, "")
+                # Clients append input transcription text. A final transcript may
+                # rewrite provisional words, so only send the finalized text.
                 final = event.get("transcript", "")
-                if final.startswith(partial) and len(final) > len(partial):
-                    content["inputTranscription"] = {"text": final[len(partial):]}
-            elif kind == "transcript_failed":
-                self.transcribed_items.pop(event.get("item_id"), None)
+                if final.strip():
+                    self.delegated_request = False
+                    content["inputTranscription"] = {"text": final}
             elif kind == "output_transcript_delta" and self.output_transcription and not self.interrupted:
                 content["outputTranscription"] = {"text": event["delta"]}
             elif kind == "tool_call" and not self.interrupted:
