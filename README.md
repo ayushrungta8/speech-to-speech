@@ -86,6 +86,19 @@ test Realtime with synthetic audio and a fake tool, install `espeak-ng` and run:
 realtime-voice-probe http://127.0.0.1:18770/v1 --key-file credentials/realtime-api-key
 ```
 
+To test spoken corrections against an isolated Gemini Live router, run this
+probe with `espeak-ng`. It starts a Friday meeting request and sends a spoken
+correction to Saturday while the first reply is still playing. The probe checks
+for a playback interruption and an audible revised answer that keeps the
+original meeting location.
+
+```sh
+python -m realtime_voice.probes.gemini_overlap ws://127.0.0.1:18774 --key-file credentials/realtime-api-key
+```
+
+Use `--opening-pcm` and `--correction-pcm` to substitute recorded or synthesized
+speech in raw mono 24 kHz PCM16 format.
+
 ## Swap an endpoint
 
 Change the matching URL and model in `.env`, then restart Realtime Voice.

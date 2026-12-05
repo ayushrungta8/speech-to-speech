@@ -7,6 +7,7 @@ from collections import deque
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from secrets import token_urlsafe
+from time import monotonic
 
 import av
 from starlette.requests import Request
@@ -20,6 +21,7 @@ CONSTRAINED_PATH = GEMINI_PATH + "Constrained"
 TOKEN_PATH = "/v1beta/auth_tokens"
 OPENMAUS_UPDATE_PREFIX = "[OpenMausBot]"
 OPENMAUS_WORKING = "You are working on the request now. Nothing is done until the result comes back; do not guess it."
+PLAYBACK_BUFFER_SECONDS = 0.25
 
 
 def text_parts(content):
@@ -60,6 +62,7 @@ class GeminiSession:
         self.resume_after_tools = False
         self.working_receipt = False
         self.response_had_audio = False
+        self.audio_playback_until = 0.0
         self.input_rate = None
         self.resampler = None
 
@@ -120,9 +123,15 @@ class GeminiSession:
             await self.append_frames(self.resampler.resample(None))
         self.input_rate = self.resampler = None
 
-    async def interrupt(self):
-        if self.active_response and not self.interrupted:
+    async def interrupt(self, websocket):
+        cancel_generation = self.active_response and not self.interrupted
+        if not cancel_generation and monotonic() >= self.audio_playback_until:
+            return
+        self.audio_playback_until = 0.0
+        if cancel_generation:
             self.interrupted = True
+        await websocket.send_json({"serverContent": {"interrupted": True}})
+        if cancel_generation:
             await self.session.cancel_response()
 
     def queue_client_turn(self, turns, complete):
@@ -201,7 +210,7 @@ class GeminiSession:
             kind = event["type"]
             content = {}
             if kind == "speech_started":
-                await self.interrupt()
+                await self.interrupt(websocket)
             elif kind == "response_started":
                 self.response_requested = False
                 self.active_response = True
@@ -209,8 +218,14 @@ class GeminiSession:
                 self.interrupted = False
             elif kind == "audio" and not self.interrupted:
                 self.response_had_audio = True
+                # The remote player can still be draining PCM after response.done.
+                pcm = event["pcm"]
+                self.audio_playback_until = (
+                    max(self.audio_playback_until, monotonic() + PLAYBACK_BUFFER_SECONDS)
+                    + len(pcm) / (2 * PCM_RATE)
+                )
                 content["modelTurn"] = {"role": "model", "parts": [{"inlineData": {
-                    "mimeType": f"audio/pcm;rate={PCM_RATE}", "data": base64.b64encode(event["pcm"]).decode("ascii"),
+                    "mimeType": f"audio/pcm;rate={PCM_RATE}", "data": base64.b64encode(pcm).decode("ascii"),
                 }}]}
             elif kind == "text_delta" and not self.interrupted:
                 content["modelTurn"] = {"role": "model", "parts": [{"text": event["delta"]}]}
@@ -240,8 +255,6 @@ class GeminiSession:
                 }]}})
             elif kind == "response_finished":
                 self.active_response = False
-                if self.interrupted:
-                    content["interrupted"] = True
                 if self.resume_after_tools:
                     self.resume_after_tools = False
                     if self.working_receipt and self.response_had_audio:

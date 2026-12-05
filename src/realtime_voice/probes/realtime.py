@@ -30,14 +30,18 @@ TOOL = {
 }
 
 
-def interruption_pcm() -> bytes:
-    wav = subprocess.check_output(["espeak-ng", "--stdout", "Stop. I need to interrupt."])
+def spoken_pcm(text: str) -> bytes:
+    wav = subprocess.check_output(["espeak-ng", "--stdout", text])
     with wave.open(io.BytesIO(wav), "rb") as source:
         samples = array("h", source.readframes(source.getnframes()))
         source_rate = source.getframerate()
     pcm = array("h", (samples[index * source_rate // RATE]
                       for index in range(len(samples) * RATE // source_rate)))
     return pcm.tobytes() + bytes(RATE * 2 * 2)
+
+
+def interruption_pcm() -> bytes:
+    return spoken_pcm("Stop. I need to interrupt.")
 
 
 async def send_pcm(connection, pcm: bytes) -> None:

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 
@@ -6,7 +7,108 @@ from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from realtime_voice.gemini_live import GEMINI_PATH, add_gemini_route
+from realtime_voice import gemini_live
+from realtime_voice.gemini_live import GEMINI_PATH, PCM_RATE, GeminiSession, add_gemini_route
+from realtime_voice.probes.gemini_overlap import check_overlap
+
+
+@pytest.mark.parametrize(
+    ("generation_finished", "speech_delay", "expected"),
+    [
+        (False, 0.0, ["audio", "flush", "cancel", "done"]),
+        (True, 0.5, ["audio", "done", "flush"]),
+        (True, 2.0, ["audio", "done"]),
+    ],
+)
+def test_gemini_barge_in_during_generation_and_buffered_playback(
+    monkeypatch, generation_finished, speech_delay, expected
+):
+    now = 10.0
+    observed = []
+    monkeypatch.setattr(gemini_live, "monotonic", lambda: now, raising=False)
+
+    class Engine:
+        async def events(self):
+            nonlocal now
+            yield {"type": "response_started"}
+            yield {"type": "audio", "pcm": bytes(2 * PCM_RATE)}
+            if generation_finished:
+                yield {"type": "response_finished"}
+            now += speech_delay
+            yield {"type": "speech_started"}
+            yield {"type": "speech_started"}
+            if not generation_finished:
+                yield {"type": "audio", "pcm": b"\x01\x00"}
+                yield {"type": "response_finished"}
+
+        async def cancel_response(self):
+            observed.append("cancel")
+
+    class Client:
+        async def send_json(self, message):
+            content = message["serverContent"]
+            if "modelTurn" in content:
+                observed.append("audio")
+            if content.get("interrupted"):
+                observed.append("flush")
+            if content.get("turnComplete"):
+                observed.append("done")
+
+    asyncio.run(GeminiSession(Engine(), {}).send_events(Client()))
+    assert observed == expected
+
+
+def test_gemini_spoken_correction_through_websocket():
+    app = FastAPI()
+    received = bytearray()
+
+    @app.websocket("/v1/realtime")
+    async def engine(socket: WebSocket):
+        await socket.accept()
+        await socket.send_json({"type": "session.created"})
+        audio = base64.b64encode(b"\x01\x00" * (PCM_RATE // 2)).decode()
+        try:
+            while True:
+                command = await socket.receive_json()
+                kind = command["type"]
+                if kind == "session.update":
+                    await socket.send_json({"type": "session.updated"})
+                elif kind == "input_audio_buffer.append":
+                    received.extend(base64.b64decode(command["audio"]))
+                    if received == b"\x01\x00":
+                        await socket.send_json({"type": "response.created", "response": {"id": "friday"}})
+                        await socket.send_json({"type": "response.output_audio.delta", "delta": audio})
+                    elif received == b"\x01\x00\x02\x00":
+                        await socket.send_json({"type": "input_audio_buffer.speech_started", "item_id": "correction"})
+                elif kind == "response.cancel":
+                    await socket.send_json({"type": "response.done"})
+                    await socket.send_json({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "transcript": "Actually, Saturday. Same place.",
+                    })
+                    await socket.send_json({"type": "response.created", "response": {"id": "saturday"}})
+                    await socket.send_json({"type": "response.output_audio.delta", "delta": audio})
+                    await socket.send_json({
+                        "type": "response.output_audio_transcript.delta", "delta": "Saturday at the lighthouse.",
+                    })
+                    await socket.send_json({"type": "response.done"})
+        except WebSocketDisconnect:
+            pass
+
+    add_gemini_route(app)
+
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as websocket:
+        class Socket:
+            async def send(self, message):
+                websocket.send_text(message)
+
+            async def recv(self):
+                return await asyncio.to_thread(websocket.receive_text)
+
+        delay, answer = asyncio.run(check_overlap(Socket(), b"\x01\x00", b"\x02\x00"))
+
+    assert delay >= 0
+    assert answer == "Saturday at the lighthouse."
 
 
 def pipeline_app(*, tools=True, transcripts=()):
