@@ -11,7 +11,7 @@ requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
-    "speech-to-speech @ git+https://github.com/huggingface/speech-to-speech.git@654f62608df2b6514608abca88c999cfc1e86749",
+    "speech-to-speech @ git+https://github.com/ayushrungta8/speech-to-speech.git@d300dcdee7ab7577fd98f8f95f2ddcb2e6c37b9a",
     "anyio>=4,<5",
     "av>=14",
     "fastapi>=0.115",

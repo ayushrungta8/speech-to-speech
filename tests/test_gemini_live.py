@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import json
+from datetime import UTC, datetime, timedelta
+from threading import Event
 
 import pytest
 from fastapi import FastAPI, WebSocket
@@ -8,7 +10,7 @@ from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from realtime_voice import gemini_live
-from realtime_voice.gemini_live import GEMINI_PATH, PCM_RATE, GeminiSession, add_gemini_route
+from realtime_voice.gemini_live import CONSTRAINED_PATH, GEMINI_PATH, PCM_RATE, TOKEN_PATH, GeminiSession, add_gemini_route
 from realtime_voice.probes.gemini_overlap import check_overlap
 
 
@@ -111,7 +113,7 @@ def test_gemini_spoken_correction_through_websocket():
     assert answer == "Saturday at the lighthouse."
 
 
-def pipeline_app(*, tools=True, transcripts=()):
+def pipeline_app(*, tools=True, transcripts=(), closed=None):
     app = FastAPI()
     commands = []
 
@@ -138,6 +140,9 @@ def pipeline_app(*, tools=True, transcripts=()):
                     await socket.send_json({"type": "response.done"})
         except WebSocketDisconnect:
             pass
+        finally:
+            if closed is not None:
+                closed.set()
 
     add_gemini_route(app)
     return app, commands
@@ -206,9 +211,6 @@ def test_gemini_requires_setup_first():
 
 
 def test_openmaus_token_is_authenticated_locked_and_single_use():
-    from datetime import UTC, datetime, timedelta
-
-    from realtime_voice.gemini_live import CONSTRAINED_PATH, TOKEN_PATH
     from realtime_voice.server import RequireRealtimeKey
 
     app, commands = pipeline_app()
@@ -291,3 +293,128 @@ def test_burst_of_bot_reply_chunks_waits_for_previous_response():
             await asyncio.gather(worker, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("partial_reply", [False, True])
+def test_gemini_failed_spoken_turn_keeps_the_socket(partial_reply):
+    app = FastAPI()
+    turns = []
+
+    @app.websocket("/v1/realtime")
+    async def engine(socket: WebSocket):
+        await socket.accept()
+        await socket.send_json({"type": "session.created"})
+        try:
+            while True:
+                command = await socket.receive_json()
+                if command["type"] == "session.update":
+                    await socket.send_json({"type": "session.updated"})
+                elif command["type"] == "input_audio_buffer.append":
+                    turns.append(command["audio"])
+                    await socket.send_json({"type": "response.created", "response": {"id": str(len(turns))}})
+                    if len(turns) > 1 or partial_reply:
+                        await socket.send_json({"type": "response.output_audio.delta", "delta": "AQACAA=="})
+                    if len(turns) == 1:
+                        await socket.send_json({"type": "error", "error": {"type": "response_failed"}})
+                        await socket.send_json({"type": "response.done", "response": {"status": "failed"}})
+                    else:
+                        await socket.send_json({"type": "response.done", "response": {"status": "completed"}})
+        except WebSocketDisconnect:
+            pass
+
+    add_gemini_route(app)
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as socket:
+        socket.send_json({"setup": {"model": "models/realtime-voice"}})
+        assert socket.receive_json() == {"setupComplete": {}}
+        for data in ("AQA=", "AgA="):
+            socket.send_json({"realtimeInput": {"audio": {"data": data, "mimeType": "audio/pcm;rate=24000"}}})
+            if data == "AgA=" or partial_reply:
+                assert socket.receive_json()["serverContent"]["modelTurn"]["parts"][0]["inlineData"]["data"] == "AQACAA=="
+            terminal = socket.receive_json()["serverContent"]
+            assert terminal["turnComplete"] is True
+            assert terminal.get("interrupted", False) is (data == "AQA=")
+    assert turns == ["AQA=", "AgA="]
+
+
+def test_gemini_constrained_resume_keeps_context_and_does_not_repeat_tools():
+
+    app, commands = pipeline_app()
+    model = "models/realtime-voice"
+    expires = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+    request = {
+        "expireTime": expires, "newSessionExpireTime": expires,
+        "bidiGenerateContentSetup": {"model": model},
+    }
+    with TestClient(app) as client:
+        token = client.post(TOKEN_PATH, json=request).json()["name"]
+        path = f"{CONSTRAINED_PATH}?access_token={token}"
+        with client.websocket_connect(path) as socket:
+            socket.send_json({"setup": {"model": model, "sessionResumption": {}}})
+            assert socket.receive_json() == {"setupComplete": {}}
+            update = socket.receive_json()["sessionResumptionUpdate"]
+            assert update["resumable"] is True
+            handle = update["newHandle"]
+            socket.send_json({"realtimeInput": {"text": "Check the weather"}})
+            call = socket.receive_json()["toolCall"]["functionCalls"][0]
+            tool_response = {"toolResponse": {"functionResponses": [
+                {"id": call["id"], "response": {"temperature": 25}},
+            ]}}
+            socket.send_json(tool_response)
+            assert "modelTurn" in socket.receive_json()["serverContent"]
+            assert socket.receive_json() == {"serverContent": {"turnComplete": True}}
+            socket.close(1006)
+
+        other_token = client.post(TOKEN_PATH, json=request).json()["name"]
+        resume = {"setup": {"model": model, "sessionResumption": {"handle": handle}}}
+        with client.websocket_connect(f"{CONSTRAINED_PATH}?access_token={other_token}") as impostor:
+            impostor.send_json(resume)
+            with pytest.raises(WebSocketDisconnect) as rejected:
+                impostor.receive_json()
+            assert rejected.value.code == 1008
+
+        with client.websocket_connect(path) as socket:
+            socket.send_json(resume)
+            assert socket.receive_json() == {"setupComplete": {}}
+            assert socket.receive_json()["sessionResumptionUpdate"]["newHandle"] != handle
+            assert socket.receive_json()["serverContent"]["turnComplete"] is True
+            socket.send_json(tool_response)
+            socket.send_json({"realtimeInput": {"text": "Is that warm?"}})
+            assert "modelTurn" in socket.receive_json()["serverContent"]
+            assert socket.receive_json() == {"serverContent": {"turnComplete": True}}
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(path):
+                pytest.fail("A normal hang-up retained the session")
+
+    assert sum(command["type"] == "session.update" for command in commands) == 1
+    assert sum(command.get("item", {}).get("type") == "function_call_output" for command in commands) == 1
+
+
+@pytest.mark.parametrize("outstanding_tool", [False, True])
+def test_gemini_does_not_resume_after_grace_or_with_an_outstanding_tool(monkeypatch, outstanding_tool):
+    if not outstanding_tool:
+        monkeypatch.setattr(gemini_live, "RESUME_GRACE_SECONDS", 0.05)
+    engine_closed = Event()
+    app, _ = pipeline_app(closed=engine_closed)
+    model = "models/realtime-voice"
+    expires = (datetime.now(UTC) + timedelta(minutes=1)).isoformat()
+
+    with TestClient(app) as client:
+        token = client.post(TOKEN_PATH, json={
+            "expireTime": expires, "newSessionExpireTime": expires,
+            "bidiGenerateContentSetup": {"model": model},
+        }).json()["name"]
+        path = f"{CONSTRAINED_PATH}?access_token={token}"
+        with client.websocket_connect(path) as socket:
+            socket.send_json({"setup": {"model": model, "sessionResumption": {}}})
+            assert socket.receive_json() == {"setupComplete": {}}
+            handle = socket.receive_json()["sessionResumptionUpdate"]["newHandle"]
+            if outstanding_tool:
+                socket.send_json({"realtimeInput": {"text": "Check the weather"}})
+                assert socket.receive_json()["toolCall"]["functionCalls"][0]["name"] == "weather"
+            socket.close(1006)
+        assert engine_closed.wait(2)
+        with pytest.raises(WebSocketDisconnect) as rejected:
+            with client.websocket_connect(path) as socket:
+                socket.send_json({"setup": {"model": model, "sessionResumption": {"handle": handle}}})
+                socket.receive_json()
+        assert rejected.value.code == 1008

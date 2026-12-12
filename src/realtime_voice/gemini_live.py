@@ -3,13 +3,16 @@
 import asyncio
 import base64
 import json
+import logging
 from collections import deque
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from secrets import token_urlsafe
+from secrets import compare_digest, token_urlsafe
 from time import monotonic
 
 import av
+from anyio import CancelScope
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
@@ -22,6 +25,8 @@ TOKEN_PATH = "/v1beta/auth_tokens"
 OPENMAUS_UPDATE_PREFIX = "[OpenMausBot]"
 OPENMAUS_WORKING = "You are working on the request now. Nothing is done until the result comes back; do not guess it."
 PLAYBACK_BUFFER_SECONDS = 0.25
+RESUME_GRACE_SECONDS = 15
+logger = logging.getLogger(__name__)
 
 
 def text_parts(content):
@@ -58,6 +63,10 @@ class GeminiSession:
         self.client_turn_ready = asyncio.Event()
         self.interrupted = False
         self.pending_tools = set()
+        self.response_tools = set()
+        self.settled_tools = set()
+        self.committing_client_turn = False
+        self.response_failed = False
         self.delegated_request = False
         self.resume_after_tools = False
         self.working_receipt = False
@@ -147,6 +156,7 @@ class GeminiSession:
             # Reserve the next response before response.created comes back.
             while self.client_turns and not (self.active_response or self.response_requested):
                 turns, complete = self.client_turns.popleft()
+                self.committing_client_turn = True
                 for role, text in turns:
                     if role == "user" and text.strip() and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
                         self.delegated_request = False
@@ -154,9 +164,11 @@ class GeminiSession:
                 if complete:
                     if self.active_response:
                         self.client_turns.appendleft(([], True))
+                        self.committing_client_turn = False
                         break
                     self.response_requested = True
                     await self.session.respond()
+                self.committing_client_turn = False
 
     async def receive(self, message, websocket):
         kind, value = next(iter(message.items()))
@@ -184,13 +196,19 @@ class GeminiSession:
             else:
                 raise ValueError("Unsupported realtime input")
         elif kind == "toolResponse":
-            responses = value["functionResponses"]
+            results = value["functionResponses"]
+            if not results:
+                raise ValueError("Expected tool responses")
+            responses = [response for response in results if response["id"] not in self.settled_tools]
+            if not responses:
+                return
             ids = [response["id"] for response in responses]
-            if not ids or len(set(ids)) != len(ids) or not set(ids) <= self.pending_tools:
+            if len(set(ids)) != len(ids) or not set(ids) <= self.pending_tools:
                 raise ValueError("Unknown or duplicate tool response")
             for response in responses:
                 await self.session.submit_tool_result(response["id"], json.dumps(response["response"]))
             self.pending_tools.difference_update(ids)
+            self.settled_tools.update(ids)
             if not self.pending_tools:
                 receipt = responses[0]["response"]
                 self.working_receipt = (
@@ -215,6 +233,8 @@ class GeminiSession:
                 self.response_requested = False
                 self.active_response = True
                 self.response_had_audio = False
+                self.response_failed = False
+                self.response_tools.clear()
                 self.interrupted = False
             elif kind == "audio" and not self.interrupted:
                 self.response_had_audio = True
@@ -250,12 +270,25 @@ class GeminiSession:
                         continue
                     self.delegated_request = True
                 self.pending_tools.add(call_id)
+                self.response_tools.add(call_id)
                 await websocket.send_json({"toolCall": {"functionCalls": [{
                     "id": call_id, "name": event["name"], "args": json.loads(event["arguments"]),
                 }]}})
             elif kind == "response_finished":
                 self.active_response = False
-                if self.resume_after_tools:
+                if self.response_failed or event.get("response", {}).get("status") == "failed":
+                    self.response_requested = False
+                    self.resume_after_tools = False
+                    self.working_receipt = False
+                    self.audio_playback_until = 0
+                    self.interrupted = True
+                    abandoned_tools = self.response_tools & self.pending_tools
+                    self.pending_tools.difference_update(abandoned_tools)
+                    self.settled_tools.update(self.response_tools)
+                    if abandoned_tools:
+                        await websocket.send_json({"toolCallCancellation": {"ids": sorted(abandoned_tools)}})
+                    content = {"interrupted": True, "turnComplete": True}
+                elif self.resume_after_tools:
                     self.resume_after_tools = False
                     if self.working_receipt and self.response_had_audio:
                         content["turnComplete"] = True
@@ -264,11 +297,24 @@ class GeminiSession:
                 elif not self.pending_tools:
                     content["turnComplete"] = True
             elif kind == "error":
-                raise OSError("Voice pipeline rejected the Live request")
+                if event.get("error", {}).get("type") != "response_failed":
+                    raise OSError("Voice pipeline rejected the Live request")
+                self.response_failed = True
+                self.interrupted = True
             if content:
                 await websocket.send_json({"serverContent": content})
             if kind == "response_finished":
                 self.client_turn_ready.set()
+
+
+@dataclass
+class DetachedSession:
+    handle: bytes
+    model: str
+    expires: datetime
+    resume_by: datetime
+    bridge: GeminiSession
+    cleanup: asyncio.Task
 
 
 async def read_message(websocket):
@@ -283,6 +329,14 @@ async def read_message(websocket):
 
 def add_gemini_route(app):
     tokens = {}
+    detached = {}
+    active_tokens = set()
+
+    async def discard_later(token, bridge, delay):
+        await asyncio.sleep(delay)
+        detached.pop(token, None)
+        await bridge.session.close()
+
 
     async def mint(request: Request):
         now = datetime.now(UTC)
@@ -307,29 +361,59 @@ def add_gemini_route(app):
         return JSONResponse({"name": token})
 
     async def live(websocket: WebSocket):
-        locked = None
-        if websocket.url.path == CONSTRAINED_PATH:
-            locked = tokens.pop(websocket.query_params.get("access_token"), None)
-            if locked is None or locked[0] <= datetime.now(UTC):
-                await websocket.close(code=1008)
-                return
-        await websocket.accept()
-        session = None
+        constrained = websocket.url.path == CONSTRAINED_PATH
+        token = websocket.query_params.get("access_token", "") if constrained else ""
+        locked = tokens.pop(token, None) if constrained else None
+        if constrained and (token in active_tokens or (
+            (locked is None or locked[0] <= datetime.now(UTC))
+            and token not in detached
+        )):
+            await websocket.close(code=1008)
+            return
+        if constrained:
+            active_tokens.add(token)
+        session = bridge = None
         tasks = set()
+        handle = None
+        expires = None
+        detached_on_close = False
         try:
+            await websocket.accept()
             async with asyncio.timeout(10):
                 first = await read_message(websocket)
             setup = first.get("setup", {})
-            if not isinstance(setup.get("model"), str) or not setup["model"]:
+            model = setup.get("model")
+            if not isinstance(model, str) or not model:
                 raise ValueError("The first message must set up a model")
-            if locked is not None:
-                if setup["model"] != locked[2]["model"] or setup.get("sessionResumption", {}).get("handle"):
-                    raise ValueError("Invalid constrained setup")
-                setup = locked[2]
-            session = await CallSession.open(app.router)
-            bridge = GeminiSession(session, setup)
-            await bridge.configure(setup)
+            resumption = setup.get("sessionResumption")
+            if resumption is not None and not isinstance(resumption, dict):
+                raise ValueError("Invalid resumption settings")
+            requested = resumption.get("handle") if resumption is not None else None
+            if requested is not None:
+                if not constrained or not isinstance(requested, str):
+                    raise ValueError("Invalid resumption handle")
+                entry = detached.get(token)
+                if (entry is None or not compare_digest(entry.handle, requested.encode()) or entry.model != model
+                        or entry.resume_by <= datetime.now(UTC) or entry.bridge.session.task.done()):
+                    raise ValueError("Invalid resumption handle")
+                detached.pop(token)
+                entry.cleanup.cancel()
+                bridge, expires = entry.bridge, entry.expires
+                session = bridge.session
+            else:
+                if constrained:
+                    if locked is None or model != locked[2]["model"]:
+                        raise ValueError("Invalid constrained setup")
+                    expires, setup = locked[1], locked[2]
+                session = await CallSession.open(app.router)
+                bridge = GeminiSession(session, setup)
+                await bridge.configure(setup)
             await websocket.send_json({"setupComplete": {}})
+            if constrained and resumption is not None:
+                handle = token_urlsafe(32)
+                await websocket.send_json({"sessionResumptionUpdate": {"newHandle": handle, "resumable": True}})
+                if requested is not None:
+                    await websocket.send_json({"serverContent": {"interrupted": True, "turnComplete": True}})
 
             async def consume():
                 while True:
@@ -340,29 +424,52 @@ def add_gemini_route(app):
                 asyncio.create_task(bridge.send_events(websocket)),
                 asyncio.create_task(bridge.send_client_turns()),
             }
-            remaining = (locked[1] - datetime.now(UTC)).total_seconds() if locked else None
+            remaining = (expires - datetime.now(UTC)).total_seconds() if expires else None
             done, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if not done:
+                logger.info("Gemini Live closing: code=1000 reason=token_expired")
                 await websocket.close(code=1000)
             for task in done:
                 task.result()
-        except WebSocketDisconnect:
-            pass
+            if done:
+                raise OSError("Realtime session closed")
+        except WebSocketDisconnect as error:
+            logger.info("Gemini Live disconnected: code=%s", error.code)
+            detached_on_close = error.code in {1001, 1005, 1006, 1012, 1013}
         except (ValueError, TypeError, KeyError, AttributeError):
+            logger.info("Gemini Live closing: code=1008 reason=invalid_message")
             with suppress(WebSocketDisconnect, RuntimeError):
                 await websocket.close(code=1008, reason="Invalid or unsupported Gemini Live message")
         except PipelineBusy:
+            logger.info("Gemini Live closing: code=1013 reason=pipeline_busy")
             await websocket.close(code=1013, reason="Voice pipeline busy")
         except (OSError, TimeoutError):
+            logger.warning("Gemini Live closing: code=1011 reason=pipeline_unavailable")
             with suppress(WebSocketDisconnect, RuntimeError):
                 await websocket.close(code=1011, reason="Voice pipeline unavailable")
         finally:
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if session is not None:
-                await session.close()
+            with CancelScope(shield=True):
+                for task in tasks:
+                    task.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                if constrained:
+                    active_tokens.discard(token)
+                if session is not None:
+                    # An in-flight write may already have dispatched a tool or consumed input.
+                    # Only retain settled turns, where no client command or tool needs replay.
+                    if (detached_on_close and handle and not session.task.done()
+                            and not (bridge.active_response or bridge.response_requested
+                                     or bridge.pending_tools or bridge.client_turns or bridge.committing_client_turn)):
+                        now = datetime.now(UTC)
+                        resume_by = min(expires, now + timedelta(seconds=RESUME_GRACE_SECONDS))
+                        delay = (resume_by - now).total_seconds()
+                        if delay > 0:
+                            cleanup = asyncio.create_task(discard_later(token, bridge, delay))
+                            detached[token] = DetachedSession(handle.encode(), model, expires, resume_by, bridge, cleanup)
+                            session = None
+                    if session is not None:
+                        await session.close()
 
     app.add_api_route(TOKEN_PATH, mint, methods=["POST"])
     app.add_api_websocket_route(GEMINI_PATH, live)
