@@ -1298,3 +1298,73 @@ if __name__ == "__main__":
             print(f"FAIL  {t.__name__}: {type(e).__name__}: {e}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     raise SystemExit(1 if failed else 0)
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_requests"),
+    [("before_output", 2), ("after_text", 1), ("after_tool_arguments", 1), ("twice", 2), ("nontransient", 1)],
+)
+def test_retry_sse_error_only_before_processing_any_chunk(monkeypatch, caplog, failure, expected_requests):
+    requests = []
+    text_chunk = {"choices": [{"index": 0, "delta": {"content": "Already sent."}, "finish_reason": None}]}
+    tool_chunk = {"choices": [{"index": 0, "delta": {"tool_calls": [{
+        "index": 0, "id": "weather-1", "type": "function", "function": {"name": "weather", "arguments": "{}"},
+    }]}, "finish_reason": None}]}
+    finish_chunk = {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+    error = {"error": {"code": 400 if failure == "nontransient" else 503, "message": "private-provider-detail"}}
+
+    class Provider(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(self.path)
+            if len(requests) > 1 and failure != "twice":
+                events = [tool_chunk, finish_chunk]
+            elif failure == "after_text":
+                events = [text_chunk, error]
+            elif failure == "after_tool_arguments":
+                events = [tool_chunk, error]
+            else:
+                events = [error]
+            payload = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("x-request-id", "test-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+    serving = threading.Thread(target=server.serve_forever)
+    serving.start()
+    monkeypatch.setattr(ChatCompletionsApiModelHandler, "warmup", lambda self: None)
+    handler = ChatCompletionsApiModelHandler(
+        threading.Event(), queue.Queue(), queue.Queue(),
+        setup_kwargs={
+            "base_url": f"http://127.0.0.1:{server.server_port}/v1", "api_key": "none",
+            "cancel_scope": CancelScope(),
+        },
+    )
+    try:
+        text, tools, _, _, end = _drive(
+            handler, response=RealtimeResponseCreateParams(output_modalities=["text"]),
+            tools=[{"type": "function", "name": "weather", "parameters": {"type": "object"}}],
+        )
+        assert len(requests) == expected_requests
+        assert "stage=stream_read request_id=test-stream error=APIError" in caplog.text
+        assert "private-provider-detail" not in caplog.text
+        if failure == "before_output":
+            assert end.error is None
+            assert [(tool.name, tool.arguments) for tool in tools] == [("weather", "{}")]
+        else:
+            assert end.error is not None
+            assert not tools
+            if failure == "after_text":
+                assert text == "Already sent."
+    finally:
+        handler.cleanup()
+        server.shutdown()
+        server.server_close()
+        serving.join()

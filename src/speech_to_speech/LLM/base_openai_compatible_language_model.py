@@ -19,6 +19,7 @@ import httpx2
 from nltk import sent_tokenize
 from openai import (
     DEFAULT_CONNECTION_LIMITS,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AsyncOpenAI,
@@ -134,6 +135,18 @@ def _read_timed_out(exc: Exception) -> bool:
     """Whether a provider read timed out; the SDK raises it as ``APITimeoutError``."""
     cause = exc.__cause__ if isinstance(exc, APITimeoutError) else exc
     return isinstance(cause, httpx2.ReadTimeout)
+
+
+def _transient_stream_failure(exc: Exception) -> bool:
+    if isinstance(exc, (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError)):
+        return True
+    if not isinstance(exc, APIError):
+        return False
+    code = exc.code if isinstance(exc.code, (int, str)) else None
+    return str(code) in {
+        "408", "429", "500", "502", "503", "504",
+        "server_error", "internal_server_error", "service_unavailable", "rate_limit_exceeded",
+    }
 
 
 class _ProviderResponseError(RuntimeError):
@@ -583,10 +596,29 @@ class BaseOpenAICompatibleHandler(BaseHandler[LLMIn, LLMOut], ABC):
             return self.stop_event.is_set() or self._turn_is_cancelled(turn) or (abandoned is not None and abandoned())
 
         async def stream_chunks():
-            response = await request(client=self._streaming_client())
-            async with response:
-                async for chunk in response:
-                    yield chunk
+            for attempt in range(2):
+                response = await request(client=self._streaming_client())
+                emitted_chunk = False
+                try:
+                    async with response:
+                        async for chunk in response:
+                            emitted_chunk = True
+                            yield chunk
+                    return
+                except Exception as exc:
+                    # Once a chunk reaches a parser it can contribute to text or a tool call.
+                    retry = attempt == 0 and not emitted_chunk and not interrupted() and _transient_stream_failure(exc)
+                    http_response = getattr(response, "response", None)
+                    headers = getattr(http_response, "headers", {})
+                    request_id = headers.get("x-request-id") or headers.get("x-openrouter-generation-id") or ""
+                    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
+                        request_id = "unavailable"
+                    logger.warning(
+                        "LLM provider stream failed: stage=stream_read request_id=%s error=%s retry=%s",
+                        request_id, type(exc).__name__, retry,
+                    )
+                    if not retry:
+                        raise
 
         chunks = stream_chunks()
 
