@@ -418,3 +418,22 @@ def test_gemini_does_not_resume_after_grace_or_with_an_outstanding_tool(monkeypa
                 socket.send_json({"setup": {"model": model, "sessionResumption": {"handle": handle}}})
                 socket.receive_json()
         assert rejected.value.code == 1008
+
+
+@pytest.mark.parametrize("english_only", [False, True])
+def test_gemini_keeps_spoken_delegation_brief_and_english_override_opt_in(monkeypatch, english_only):
+    if english_only:
+        monkeypatch.setenv("S2S_VOICE_ENGLISH_ONLY", "1")
+    else:
+        monkeypatch.delenv("S2S_VOICE_ENGLISH_ONLY", raising=False)
+    app, commands = pipeline_app()
+    with TestClient(app) as client, client.websocket_connect(GEMINI_PATH) as socket:
+        socket.send_json({"setup": {
+            "model": "models/realtime-voice",
+            "tools": [{"functionDeclarations": [{"name": "delegate"}]}],
+        }})
+        assert socket.receive_json() == {"setupComplete": {}}
+
+    instruction = commands[0]["session"]["instructions"]
+    assert "Say just the main outcome in one short sentence" in instruction
+    assert ("always English" in instruction) is english_only

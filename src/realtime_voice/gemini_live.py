@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import os
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
@@ -94,6 +95,30 @@ class GeminiSession:
                 "Never send the initial tool call by itself. "
                 "For tool results and further calls for the same request, continue without repeating "
                 "the acknowledgment."
+            )
+        if self.modality == "AUDIO" and any(tool["name"] == "delegate" for tool in tools):
+            instruction += (
+                "\n\nFor ordinary conversation, answer in one short sentence by default. "
+                "End once you have answered. For greetings, greet back without adding a question or offer. "
+                "Ask a follow-up only when clarification is needed to answer the request. "
+                "Before delegating, say briefly what you are checking. For an action, check whether it can be done. "
+                "For example, say 'Let me check whether I can book that.' Avoid promising the work or its outcome. "
+                "When a final bot result arrives through the delegate tool or an [OpenMausBot] update, "
+                "its full text is already in the chat. Say just the main outcome in one short sentence. "
+                "If the work was blocked or declined, say so plainly. Use only the reason stated in the result. "
+                "If the result says you lack access or an integration, say you could not do it here "
+                "without implying that nobody can do it online. "
+                "Point to the chat when details are useful. Leave lists, logs and step-by-step detail in chat "
+                "unless the user asks to hear them. Treat further chunks of the same result as detail, "
+                "and speak only if they change the outcome. Ask for any permission, decision, or clarification "
+                "the result requires, and wait for the user's answer."
+            )
+        if self.modality == "AUDIO" and os.environ.get("S2S_VOICE_ENGLISH_ONLY") == "1":
+            instruction += (
+                "\n\nThe spoken output language for this session is always English. "
+                "This overrides any instruction to match the user's language. "
+                "Understand Hindi and Hinglish input and translate any bot result into English before summarizing it. "
+                "Use English for greetings, acknowledgments, questions, and final replies."
             )
         await self.session.configure(
             instruction,
