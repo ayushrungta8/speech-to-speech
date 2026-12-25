@@ -18,15 +18,23 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from . import bot_results, confirm
+from .floor import Floor, PacedPlayer
 from .realtime_adapter import PCM_RATE, CallSession, PipelineBusy
 
 GEMINI_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 CONSTRAINED_PATH = GEMINI_PATH + "Constrained"
 TOKEN_PATH = "/v1beta/auth_tokens"
-OPENMAUS_UPDATE_PREFIX = "[OpenMausBot]"
-OPENMAUS_WORKING = "You are working on the request now. Nothing is done until the result comes back; do not guess it."
 PLAYBACK_BUFFER_SECONDS = 0.25
 RESUME_GRACE_SECONDS = 15
+# The engine turns down a reply while it prepares another one or waits for tools.
+ENGINE_BUSY = {"conversation_already_has_active_response", "function_call_output_pending"}
+RETRY_SECONDS = 0.5
+POLL_SECONDS = 0.05
+# A held request is given up after this much quiet if a bot has something to say.
+UNANSWERED_SECONDS = 30
+# An update cut off sooner than this is said again.
+HEARD_MS = 1000
 logger = logging.getLogger(__name__)
 
 
@@ -59,7 +67,17 @@ class GeminiSession:
         if self.modality not in {"AUDIO", "TEXT"}:
             raise ValueError("Only AUDIO or TEXT response modality is supported")
         self.active_response = False
-        self.response_requested = False
+        # Bot updates wait for a quiet moment. Each is (text, times already tried).
+        self.updates = deque()
+        # The reply asked for but not started, the update being spoken, and the start of the quiet.
+        self.asking = self.update = self.quiet_since = None
+        self.asks, self.ask_after = 0, 0.0
+        # Bot results the user has not heard yet, and those the current reply can mention.
+        self.unsaid, self.saying = {}, set()
+        # Tool calls the engine has forgotten but the client may still answer.
+        self.orphans = set()
+        self.unreadable_call = False
+        self.response_had_words = False
         self.client_turns = deque()
         self.client_turn_ready = asyncio.Event()
         self.interrupted = False
@@ -75,6 +93,44 @@ class GeminiSession:
         self.audio_playback_until = 0.0
         self.input_rate = None
         self.resampler = None
+        self.floor = self.cancelling = None
+        self.confirmation = confirm.Confirmation() if os.environ.get("REALTIME_CONFIRM_ACTIONS") == "1" else None
+        self.said = ""
+        # Speech kept back until it is clear whether the request must be confirmed first.
+        self.screened = None
+
+    def attach_floor(self, websocket):
+        """Pace speech to this client so that an interruption can be undone."""
+        async def send_audio(pcm):
+            await websocket.send_json({"serverContent": self.audio_content(pcm)})
+
+        async def send_message(content):
+            await websocket.send_json({"serverContent": content})
+
+        def generating():
+            return self.active_response and not self.interrupted
+
+        def cancel():
+            if generating():
+                self.interrupted = True
+                self.cancelling = asyncio.create_task(self.cancel_quietly())
+            elif self.update is not None and self.barely_heard():
+                # Speech is generated faster than it plays, so this is the usual way an update is cut off.
+                self.cancelling = asyncio.create_task(self.repeat_update())
+
+        self.floor = Floor(PacedPlayer(send_audio, send_message), generating, cancel)
+        Floor.registry[self.session.id] = self.floor
+        return self.floor
+
+    async def cancel_quietly(self):
+        with suppress(OSError):
+            await self.session.cancel_response()
+
+    @staticmethod
+    def audio_content(pcm):
+        return {"modelTurn": {"role": "model", "parts": [{"inlineData": {
+            "mimeType": f"audio/pcm;rate={PCM_RATE}", "data": base64.b64encode(pcm).decode("ascii"),
+        }}]}}
 
     async def configure(self, setup):
         tools = [
@@ -103,7 +159,8 @@ class GeminiSession:
                 "Ask a follow-up only when clarification is needed to answer the request. "
                 "Before delegating, say briefly what you are checking. For an action, check whether it can be done. "
                 "For example, say 'Let me check whether I can book that.' Avoid promising the work or its outcome. "
-                "When a final bot result arrives through the delegate tool or an [OpenMausBot] update, "
+                "When a final bot result arrives through the delegate tool or an update that starts with "
+                f"{' or '.join(bot_results.UPDATE_PREFIXES)}, "
                 "its full text is already in the chat. Say just the main outcome in one short sentence. "
                 "If the work was blocked or declined, say so plainly. Use only the reason stated in the result. "
                 "If the result says you lack access or an integration, say you could not do it here "
@@ -112,7 +169,9 @@ class GeminiSession:
                 "unless the user asks to hear them. Treat further chunks of the same result as detail, "
                 "and speak only if they change the outcome. Ask for any permission, decision, or clarification "
                 "the result requires, and wait for the user's answer."
-            )
+            ) + bot_results.INSTRUCTION
+        if self.confirmation is not None and any(tool["name"] == "delegate" for tool in tools):
+            instruction += confirm.INSTRUCTION
         if self.modality == "AUDIO" and os.environ.get("S2S_VOICE_ENGLISH_ONLY") == "1":
             instruction += (
                 "\n\nThe spoken output language for this session is always English. "
@@ -122,7 +181,7 @@ class GeminiSession:
             )
         await self.session.configure(
             instruction,
-            tools, modality=self.modality.lower(), transcribe=self.input_transcription,
+            tools, modality=self.modality.lower(), transcribe=self.input_transcription or self.confirmation is not None,
         )
 
     async def audio(self, blob):
@@ -168,32 +227,97 @@ class GeminiSession:
         if cancel_generation:
             await self.session.cancel_response()
 
+    def detach(self):
+        """The connection dropped, so a question still playing was not heard."""
+        unplayed = self.floor.player.unplayed_seconds() if self.floor is not None else self.audio_playback_until - monotonic()
+        if self.confirmation is not None and unplayed > confirm.MAX_UNHEARD_SECONDS:
+            self.confirmation.asked = False
+
     def queue_client_turn(self, turns, complete):
-        if len(self.client_turns) >= 64:
+        if len(self.client_turns) + len(self.updates) >= 64:
             raise ValueError("Too many queued Gemini Live turns")
-        self.client_turns.append((turns, complete))
+        if complete and turns and all(role == "user" and bot_results.is_update(text) for role, text in turns):
+            self.updates.extend((text, 0) for _, text in turns)
+        else:
+            self.client_turns.append((turns, complete, False))
+        self.client_turn_ready.set()
+
+    def may_reply(self):
+        """Nobody is speaking or about to be answered, so the engine will accept a reply."""
+        if self.active_response or self.asking is not None or monotonic() < self.ask_after:
+            return False
+        return self.floor is None or not (self.floor.user_has_floor() or self.floor.engine_busy())
+
+    def may_update(self):
+        """The call is quiet and no question to the user is open."""
+        playing = monotonic() < self.audio_playback_until
+        if self.floor is not None:
+            playing = self.floor.player.playing or self.floor.player.paused
+        if not self.may_reply() or self.client_turns or self.pending_tools or playing:
+            self.quiet_since = None
+            return False
+        if self.confirmation is not None and self.confirmation.held is not None:
+            self.quiet_since = self.quiet_since or monotonic()
+            if monotonic() - self.quiet_since < UNANSWERED_SECONDS:
+                return False
+            self.confirmation.lapse()
+        self.quiet_since = None
+        return True
+
+    async def ask(self, kind, entry, texts, tools=True):
+        self.asks += 1
+        self.asking = (f"ask{self.asks}", kind, entry)
+        await self.session.respond(self.asking[0], texts, tools)
+
+    def refused(self):
+        """Put back what the engine turned down. It was not added to the conversation."""
+        if self.asking is not None:
+            _, kind, entry = self.asking
+            (self.updates if kind == "update" else self.client_turns).appendleft(entry)
+            self.asking = None
+        self.ask_after = monotonic() + RETRY_SECONDS
         self.client_turn_ready.set()
 
     async def send_client_turns(self):
         while True:
-            await self.client_turn_ready.wait()
+            if not (self.client_turns or self.updates):
+                await self.client_turn_ready.wait()
             self.client_turn_ready.clear()
-            # Reserve the next response before response.created comes back.
-            while self.client_turns and not (self.active_response or self.response_requested):
-                turns, complete = self.client_turns.popleft()
+            if self.client_turns and self.may_reply():
+                turns, complete, noted = self.client_turns.popleft()
                 self.committing_client_turn = True
                 for role, text in turns:
-                    if role == "user" and text.strip() and not text.lstrip().startswith(OPENMAUS_UPDATE_PREFIX):
+                    if role == "user" and text.strip() and not noted and not bot_results.is_update(text):
                         self.delegated_request = False
-                    await self.session.add_text(role, text)
+                        if self.confirmation is not None:
+                            self.confirmation.unheard_seconds = 0.0
+                            self.confirmation.user_said(text)
                 if complete:
-                    if self.active_response:
-                        self.client_turns.appendleft(([], True))
-                        self.committing_client_turn = False
-                        break
-                    self.response_requested = True
-                    await self.session.respond()
+                    await self.ask("reply", (turns, complete, True), turns)
+                else:
+                    for role, text in turns:
+                        await self.session.add_text(role, text)
                 self.committing_client_turn = False
+            elif self.updates and self.may_update():
+                entry = self.updates.popleft()
+                # Only the user's words may start work, so an update gets no tools.
+                await self.ask("update", entry, [("user", entry[0])], tools=False)
+            if self.client_turns or self.updates:
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(POLL_SECONDS):
+                        await self.client_turn_ready.wait()
+
+    async def repeat_update(self):
+        """Say an update again, once, because its reply never reached the user."""
+        ask, (text, tries) = self.update
+        self.update = None
+        if not tries:
+            await self.session.forget(f"{ask}_0")
+            self.updates.appendleft((text, tries + 1))
+            self.client_turn_ready.set()
+
+    def barely_heard(self):
+        return self.floor is not None and max((self.floor.heard or {}).values(), default=0) < HEARD_MS
 
     async def receive(self, message, websocket):
         kind, value = next(iter(message.items()))
@@ -228,88 +352,201 @@ class GeminiSession:
             if not responses:
                 return
             ids = [response["id"] for response in responses]
-            if len(set(ids)) != len(ids) or not set(ids) <= self.pending_tools:
+            if len(set(ids)) != len(ids) or not set(ids) <= self.pending_tools | self.orphans:
                 raise ValueError("Unknown or duplicate tool response")
+            for response in [r for r in responses if r["id"] in self.orphans]:
+                self.late_result(bot_results.explain(response["response"]))
+                self.orphans.discard(response["id"])
+                self.settled_tools.add(response["id"])
+                responses.remove(response)
+            if not responses:
+                return
+            ids = [response["id"] for response in responses]
             for response in responses:
-                await self.session.submit_tool_result(response["id"], json.dumps(response["response"]))
+                receipt = bot_results.explain(response["response"])
+                self.unsaid[response["id"]] = receipt
+                await self.session.submit_tool_result(response["id"], json.dumps(receipt))
+                if self.confirmation is not None and not bot_results.is_receipt(receipt):
+                    self.confirmation.about_update = True
             self.pending_tools.difference_update(ids)
             self.settled_tools.update(ids)
             if not self.pending_tools:
-                receipt = responses[0]["response"]
-                self.working_receipt = (
-                    len(responses) == 1 and isinstance(receipt, dict) and receipt.get("result") == OPENMAUS_WORKING
-                )
-                if self.active_response or self.response_requested:
+                self.working_receipt = len(responses) == 1 and bot_results.is_working(responses[0]["response"])
+                if self.active_response or self.asking is not None:
                     self.resume_after_tools = True
                 elif self.working_receipt and self.response_had_audio:
-                    await websocket.send_json({"serverContent": {"turnComplete": True}})
+                    if self.floor is not None:
+                        self.floor.player.message({"turnComplete": True})
+                    else:
+                        await websocket.send_json({"serverContent": {"turnComplete": True}})
                 else:
                     self.queue_client_turn([], True)
         else:
             raise ValueError("Unsupported Gemini Live message")
+
+    def late_result(self, receipt):
+        """Tell the user about a result whose own reply was lost."""
+        if not bot_results.is_receipt(receipt):
+            self.updates.append((f"{bot_results.UPDATE_PREFIXES[0]} An earlier request came back: {json.dumps(receipt)}", 0))
+            self.client_turn_ready.set()
+
+    async def speak(self, event, websocket):
+        """Pass on a piece of the reply's audio or caption."""
+        self.response_had_words = True
+        if event["type"] == "output_transcript_delta":
+            self.said += event["delta"]
+            if self.floor is not None:
+                self.floor.reply_text += event["delta"]
+            if not self.output_transcription:
+                return
+            content = {"outputTranscription": {"text": event["delta"]}}
+            if self.floor is not None:
+                # Keep captions in step with paced speech.
+                self.floor.player.message(content)
+                return
+        else:
+            self.response_had_audio = True
+            pcm = event["pcm"]
+            if self.floor is not None:
+                self.floor.player.audio(pcm, event.get("item_id"))
+                return
+            # The remote player can still be draining PCM after response.done.
+            self.audio_playback_until = (
+                max(self.audio_playback_until, monotonic() + PLAYBACK_BUFFER_SECONDS)
+                + len(pcm) / (2 * PCM_RATE)
+            )
+            content = self.audio_content(pcm)
+        await websocket.send_json({"serverContent": content})
+
+    async def release_screened(self, websocket):
+        events, self.screened = self.screened or [], None
+        for event in events:
+            await self.speak(event, websocket)
 
     async def send_events(self, websocket):
         async for event in self.session.events():
             kind = event["type"]
             content = {}
             if kind == "speech_started":
-                await self.interrupt(websocket)
+                if self.confirmation is not None:
+                    self.confirmation.unheard_seconds = (
+                        self.floor.unplayed_seconds if self.floor is not None
+                        else max(0.0, self.audio_playback_until - monotonic())
+                    )
+                # With a floor, the overlap was already paused before this event.
+                if self.floor is None:
+                    await self.interrupt(websocket)
             elif kind == "response_started":
-                self.response_requested = False
+                ask = (event.get("response", {}).get("metadata") or {}).get("ask")
+                self.update = None
+                if self.asking is not None and ask == self.asking[0]:
+                    if self.asking[1] == "update":
+                        self.update = (ask, self.asking[2])
+                        self.delegated_request = True
+                        if self.confirmation is not None:
+                            self.confirmation.about_update, self.confirmation.answering_bot = True, None
+                    self.asking = None
+                self.saying = set(self.unsaid)
+                self.response_had_words = False
                 self.active_response = True
                 self.response_had_audio = False
                 self.response_failed = False
                 self.response_tools.clear()
                 self.interrupted = False
-            elif kind == "audio" and not self.interrupted:
-                self.response_had_audio = True
-                # The remote player can still be draining PCM after response.done.
-                pcm = event["pcm"]
-                self.audio_playback_until = (
-                    max(self.audio_playback_until, monotonic() + PLAYBACK_BUFFER_SECONDS)
-                    + len(pcm) / (2 * PCM_RATE)
-                )
-                content["modelTurn"] = {"role": "model", "parts": [{"inlineData": {
-                    "mimeType": f"audio/pcm;rate={PCM_RATE}", "data": base64.b64encode(pcm).decode("ascii"),
-                }}]}
+                self.said = ""
+                self.screened = [] if self.confirmation is not None and self.confirmation.take_screen() else None
+                if self.floor is not None:
+                    self.floor.reply_text = ""
+            elif kind in {"audio", "output_transcript_delta"} and not self.interrupted:
+                if self.screened is None:
+                    await self.speak(event, websocket)
+                else:
+                    self.screened.append(event)
             elif kind == "text_delta" and not self.interrupted:
+                self.response_had_words = True
                 content["modelTurn"] = {"role": "model", "parts": [{"text": event["delta"]}]}
-            elif kind == "transcript_completed" and self.input_transcription:
+            elif kind == "transcript_completed":
                 # Clients append input transcription text. A final transcript may
                 # rewrite provisional words, so only send the finalized text.
                 final = event.get("transcript", "")
                 if final.strip():
-                    self.delegated_request = False
+                    self.delegated_request = self.unreadable_call = False
+                    # Words that ask for a change stay here until confirmed, because
+                    # the client also gives the bot the call transcript.
+                    show = self.confirmation is None or self.confirmation.user_said(final)
+                if final.strip() and show and self.input_transcription:
                     content["inputTranscription"] = {"text": final}
-            elif kind == "output_transcript_delta" and self.output_transcription and not self.interrupted:
-                content["outputTranscription"] = {"text": event["delta"]}
             elif kind == "tool_call" and not self.interrupted:
                 call_id = event["call_id"]
+                try:
+                    arguments = json.loads(event["arguments"])
+                except ValueError:
+                    arguments = None
+                if not isinstance(arguments, dict):
+                    logger.warning("The model sent an unreadable tool call")
+                    await self.session.submit_tool_result(call_id, json.dumps(
+                        {"status": "failed", "result": "The request was unreadable and was not sent. Ask the user to repeat it."}))
+                    # Asked for once more only, so a confused model cannot loop.
+                    self.resume_after_tools, self.working_receipt = not self.unreadable_call, False
+                    self.unreadable_call = True
+                    continue
                 if event["name"] == "delegate":
                     if self.delegated_request:
                         # Close the model's tool item locally without starting another
-                        # model response. OpenMaus will send the original bot result.
+                        # model response. The client will send the original bot result.
                         await self.session.submit_tool_result(
                             call_id, json.dumps({"status": "already_forwarded"})
                         )
                         continue
+                    if self.confirmation is not None:
+                        checked = self.confirmation.check(arguments)
+                        if checked is None:
+                            logger.info("Delegation: holding a request until the user confirms it")
+                            await self.session.submit_tool_result(call_id, self.confirmation.result())
+                            self.resume_after_tools, self.working_receipt = True, False
+                            # "I'll send that now" would be untrue, so only the question is spoken.
+                            self.screened = None if self.screened is None else []
+                            self.delegated_request = True
+                            continue
+                        arguments, words = checked
+                        await self.release_screened(websocket)
+                        if words and self.input_transcription:
+                            await websocket.send_json({"serverContent": {"inputTranscription": {"text": words}}})
                     self.delegated_request = True
                 self.pending_tools.add(call_id)
                 self.response_tools.add(call_id)
                 await websocket.send_json({"toolCall": {"functionCalls": [{
-                    "id": call_id, "name": event["name"], "args": json.loads(event["arguments"]),
+                    "id": call_id, "name": event["name"], "args": arguments,
                 }]}})
             elif kind == "response_finished":
                 self.active_response = False
-                if self.response_failed or event.get("response", {}).get("status") == "failed":
-                    self.response_requested = False
+                if self.interrupted:
+                    self.screened = None
+                await self.release_screened(websocket)
+                if self.confirmation is not None:
+                    self.confirmation.reply_finished(self.said, self.interrupted or self.response_failed)
+                    if self.interrupted and self.confirmation.held is not None:
+                        # The user spoke over it, so their words get the next reply.
+                        self.resume_after_tools = False
+                failed = self.response_failed or event.get("response", {}).get("status") == "failed"
+                silent = not (self.response_had_words or self.response_tools or self.resume_after_tools or self.interrupted)
+                for call_id in [c for c in self.unsaid if failed or c in self.saying]:
+                    receipt = self.unsaid.pop(call_id)
+                    if failed or silent:
+                        self.late_result(receipt)
+                if self.update is not None and (failed or silent or self.interrupted and self.barely_heard()):
+                    await self.repeat_update()
+                if failed:
                     self.resume_after_tools = False
                     self.working_receipt = False
                     self.audio_playback_until = 0
                     self.interrupted = True
                     abandoned_tools = self.response_tools & self.pending_tools
-                    self.pending_tools.difference_update(abandoned_tools)
-                    self.settled_tools.update(self.response_tools)
+                    # The engine forgets these calls, but the client may already be running them.
+                    self.pending_tools -= abandoned_tools
+                    self.orphans |= abandoned_tools
+                    if self.confirmation is not None and not self.confirmation.asked:
+                        self.confirmation.drop()
                     if abandoned_tools:
                         await websocket.send_json({"toolCallCancellation": {"ids": sorted(abandoned_tools)}})
                     content = {"interrupted": True, "turnComplete": True}
@@ -322,12 +559,26 @@ class GeminiSession:
                 elif not self.pending_tools:
                     content["turnComplete"] = True
             elif kind == "error":
-                if event.get("error", {}).get("type") != "response_failed":
-                    raise OSError("Voice pipeline rejected the Live request")
+                problem = event.get("error", {}).get("type")
+                if problem in ENGINE_BUSY:
+                    logger.info("Reply turned down (%s), asking again", problem)
+                    self.refused()
+                    continue
+                if problem != "response_failed":
+                    logger.warning("Voice pipeline error: %s", problem)
+                    if self.asking is not None and event.get("error", {}).get("event_id") == self.asking[0]:
+                        self.asking = None
+                    continue
                 self.response_failed = True
                 self.interrupted = True
             if content:
-                await websocket.send_json({"serverContent": content})
+                if self.floor is not None and "inputTranscription" not in content:
+                    if content.get("interrupted"):
+                        self.floor.player.flush()
+                    # Keep captions and turn completion in step with paced speech.
+                    self.floor.player.message(content)
+                else:
+                    await websocket.send_json({"serverContent": content})
             if kind == "response_finished":
                 self.client_turn_ready.set()
 
@@ -397,7 +648,7 @@ def add_gemini_route(app):
             return
         if constrained:
             active_tokens.add(token)
-        session = bridge = None
+        session = bridge = floor = None
         tasks = set()
         handle = None
         expires = None
@@ -440,6 +691,9 @@ def add_gemini_route(app):
                 if requested is not None:
                     await websocket.send_json({"serverContent": {"interrupted": True, "turnComplete": True}})
 
+            if os.environ.get("REALTIME_REVERSIBLE_INTERRUPTIONS") == "1" and session.id:
+                floor = bridge.attach_floor(websocket)
+
             async def consume():
                 while True:
                     await bridge.receive(await read_message(websocket), websocket)
@@ -449,6 +703,8 @@ def add_gemini_route(app):
                 asyncio.create_task(bridge.send_events(websocket)),
                 asyncio.create_task(bridge.send_client_turns()),
             }
+            if floor is not None:
+                tasks.add(asyncio.create_task(floor.player.run()))
             remaining = (expires - datetime.now(UTC)).total_seconds() if expires else None
             done, _ = await asyncio.wait(tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
             if not done:
@@ -478,13 +734,17 @@ def add_gemini_route(app):
                     task.cancel()
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
+                if bridge is not None:
+                    bridge.detach()
+                if floor is not None:
+                    floor.close()
                 if constrained:
                     active_tokens.discard(token)
                 if session is not None:
                     # An in-flight write may already have dispatched a tool or consumed input.
                     # Only retain settled turns, where no client command or tool needs replay.
                     if (detached_on_close and handle and not session.task.done()
-                            and not (bridge.active_response or bridge.response_requested
+                            and not (bridge.active_response or bridge.asking
                                      or bridge.pending_tools or bridge.client_turns or bridge.committing_client_turn)):
                         now = datetime.now(UTC)
                         resume_by = min(expires, now + timedelta(seconds=RESUME_GRACE_SECONDS))

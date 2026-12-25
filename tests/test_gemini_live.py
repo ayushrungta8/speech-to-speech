@@ -129,7 +129,8 @@ def pipeline_app(*, tools=True, transcripts=(), closed=None):
                 if kind == "session.update":
                     await socket.send_json({"type": "session.updated"})
                 elif kind == "response.create":
-                    await socket.send_json({"type": "response.created", "response": {"id": "r1"}})
+                    await socket.send_json({"type": "response.created", "response": {
+                        "id": "r1", "metadata": command["response"]["metadata"]}})
                     for event in transcripts:
                         await socket.send_json(event)
                     if tools and not any(c.get("item", {}).get("type") == "function_call_output" for c in commands):
@@ -247,17 +248,15 @@ def test_burst_of_bot_reply_chunks_waits_for_previous_response():
             self.commands = []
             self.responses = asyncio.Queue()
 
-        async def add_text(self, role, text):
-            self.commands.append((role, text))
-
-        async def respond(self):
-            self.commands.append("respond")
-            self.responses.put_nowait(None)
+        async def respond(self, ask, texts, tools=True):
+            self.commands += [*texts, "respond"]
+            self.responses.put_nowait(ask)
 
         async def events(self):
             for text in ("First", "Second"):
-                await self.responses.get()
-                yield {"type": "response_started"}
+                ask = await self.responses.get()
+                yield {"type": "response_started", "response": {"metadata": {"ask": ask}}}
+                yield {"type": "text_delta", "delta": text}
                 assert self.commands[-2:] == [("user", f"[OpenMausBot] {text}"), "respond"]
                 assert self.responses.empty()
                 yield {"type": "response_finished"}
@@ -280,7 +279,7 @@ def test_burst_of_bot_reply_chunks_waits_for_previous_response():
         try:
             async with asyncio.timeout(1):
                 await bridge.send_events(socket)
-                assert socket.events == [{"serverContent": {"turnComplete": True}}] * 2
+                assert sum("turnComplete" in event["serverContent"] for event in socket.events) == 2
                 await bridge.receive({"realtimeInput": {"text": "Follow-up"}}, socket)
                 await speech.responses.get()
                 assert speech.commands == [
@@ -437,3 +436,46 @@ def test_gemini_keeps_spoken_delegation_brief_and_english_override_opt_in(monkey
     instruction = commands[0]["session"]["instructions"]
     assert "Say just the main outcome in one short sentence" in instruction
     assert ("always English" in instruction) is english_only
+
+
+@pytest.mark.parametrize("problem", ["conversation_already_has_active_response", "function_call_output_pending"])
+def test_a_refused_reply_is_asked_for_again_later(monkeypatch, problem):
+    monkeypatch.setattr(gemini_live, "RETRY_SECONDS", 0.02)
+
+    async def exercise():
+        asked, events = [], asyncio.Queue()
+
+        class Engine:
+            async def respond(self, ask, texts, tools=True):
+                asked.append((texts, tools))
+                if len(asked) == 1:
+                    events.put_nowait({"type": "error", "error": {"type": problem, "event_id": ask}})
+                    return
+                events.put_nowait({"type": "response_started", "response": {"metadata": {"ask": ask}}})
+                events.put_nowait({"type": "output_transcript_delta", "delta": "Done."})
+                events.put_nowait({"type": "response_finished"})
+
+            async def events(self):
+                while True:
+                    yield await events.get()
+
+        class Socket:
+            async def send_json(self, event):
+                if event["serverContent"].get("turnComplete"):
+                    finished.set()
+
+        finished = asyncio.Event()
+        bridge = GeminiSession(Engine(), {})
+        tasks = [asyncio.create_task(bridge.send_events(Socket())), asyncio.create_task(bridge.send_client_turns())]
+        try:
+            bridge.queue_client_turn([("user", "[Mochi update] Done")], True)
+            async with asyncio.timeout(2):
+                await finished.wait()
+            assert asked == [([("user", "[Mochi update] Done")], False)] * 2
+            assert not any(task.done() for task in tasks) and not bridge.updates
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(exercise())

@@ -35,6 +35,7 @@ class CallSession:
     def __init__(self, router):
         self.commands, incoming = create_memory_object_stream(16)
         outgoing, self.output = create_memory_object_stream(16)
+        self.id = None
         first = True
 
         async def receive():
@@ -74,6 +75,7 @@ class CallSession:
                 raise OSError("Call session closed during startup") from error
             if first.get("type") != "session.created":
                 raise PipelineBusy
+            session.id = first.get("session", {}).get("id")
         except (Exception, asyncio.CancelledError):
             await session.close()
             raise
@@ -114,8 +116,20 @@ class CallSession:
             "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}],
         })
 
-    async def respond(self):
-        await self._send("response.create")
+    async def respond(self, ask="", texts=(), tools=True):
+        """Ask for a reply. The engine adds *texts* only if it accepts, and echoes *ask*."""
+        response = {"metadata": {"ask": ask}}
+        if texts:
+            response["input"] = [
+                {"type": "message", "id": f"{ask}_{n}", "role": role,
+                 "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}
+                for n, (role, text) in enumerate(texts)]
+        if not tools:
+            response["tool_choice"] = "none"
+        await self._send("response.create", event_id=ask, response=response)
+
+    async def forget(self, item_id):
+        await self._send("conversation.item.delete", item_id=item_id)
 
     async def append_audio(self, pcm):
         await self._send("input_audio_buffer.append", audio=base64.b64encode(pcm).decode())

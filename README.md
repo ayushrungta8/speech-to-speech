@@ -99,7 +99,48 @@ python -m realtime_voice.probes.gemini_overlap ws://127.0.0.1:18774 --key-file c
 Use `--opening-pcm` and `--correction-pcm` to substitute recorded or synthesized
 speech in raw mono 24 kHz PCM16 format.
 
+### Reversible interruptions
+
+Set `REALTIME_REVERSIBLE_INTERRUPTIONS=1` to change what happens when someone
+talks over a Gemini Live reply. The reply pauses. It carries on after a short
+acknowledgment such as "okay", "mm-hmm" or "haan", or after a noise without
+words. Any other words, or 0.9 seconds of continuous speech, stop it, and the
+conversation keeps only the part that was played. "Yes" and "okay" still answer
+a reply that ends in a question. The server sends speech about 0.2 seconds
+ahead of playback, so clients need no changes. The setting is off by default.
+
+### Confirm actions before they are sent
+
+Set `REALTIME_CONFIRM_ACTIONS=1` to hold Gemini Live `delegate` calls that would
+send, delete, pay, book or otherwise change something. The server reads the
+request back word for word and forwards exactly that text only after a clear
+"yes" to the whole question. A correction is read back again. Plain questions
+and lookups go straight through, and anything unclear is read back. Until it is
+confirmed, wording that clearly asks for a change is not sent to the client as a
+transcript either, because the client also gives the bot the call transcript.
+Asking what failed or why is a question, so it is not held. The setting is off
+by default.
+
+### Results from a bot
+
+A client can add `status` to a `delegate` tool response: `done`, `failed`,
+`unknown`, `working` or `queued`. After `working` or `queued`, it sends the
+outcome later as a completed client turn whose text starts with
+`[Mochi update]` (`[OpenMausBot]` also works). An unknown outcome is never
+spoken as a failure, because retrying could do the action twice. Raw timeout
+and busy errors from Mochi versions without `status` are translated the same way.
+
+An update waits until the user has finished and been answered, nothing is
+playing, and no action is waiting for a "yes". If that question gets no answer,
+the action is dropped after 30 seconds of quiet and the update is spoken. An
+update that fails or is cut off in its first second is spoken once more. It
+cannot start work by itself.
+
 ## Swap an endpoint
+
+Set `INFERENCE_EXTRA_BODY` to a JSON object to add fields to every inference
+request, such as OpenRouter's `provider` and `reasoning` settings. Tool code that
+a model writes as ordinary text is never spoken.
 
 Change the matching URL and model in `.env`, then restart Realtime Voice.
 To change which provider APIs the pipeline uses, copy and edit
@@ -109,6 +150,11 @@ The router supports the engine's endpoint-backed Realtime, vLLM Realtime,
 and batch transcription adapters, Chat Completions and Responses for
 inference, and OpenAI-compatible speech. Batch transcription gives you
 fewer live cues for interruptions than streaming transcription.
+
+If your WebSocket transcription server only returns text when audio is
+committed, use [pipeline-whole-turn.yaml](src/realtime_voice/pipeline-whole-turn.yaml)
+with its HTTP endpoint instead. The engine commits at every short pause, so
+the server would otherwise hear a sentence in separate pieces.
 
 Realtime Voice keeps speech detection and turn timing on the CPU. Your
 endpoints load the transcription, inference, and speech models. The pinned
@@ -124,4 +170,8 @@ The Python package lives in [`src/realtime_voice/`](src/realtime_voice).
 - `server.py` loads the backend config, authenticates clients, and serves both APIs.
 - `realtime_adapter.py` opens an in-process session with the shared Realtime engine.
 - `gemini_live.py` translates Gemini Live WebSocket messages to and from that session.
+- `floor.py` pauses, resumes, or stops a reply when the user talks over it.
+- `confirm.py` decides which requests must be read back before they are sent.
+- `bot_results.py` turns bot replies and errors into what is actually known.
+- `llm_output.py` adds inference settings and keeps tool code out of speech.
 - `probes/realtime.py` exercises the OpenAI Realtime WebSocket.

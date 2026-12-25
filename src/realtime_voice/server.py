@@ -106,6 +106,20 @@ def serve():
         app.add_middleware(RequireRealtimeKey, key=key)
         return app
 
+    if os.environ.get("REALTIME_LIVEKIT_TURN") == "1":
+        from speech_to_speech.VAD import smart_turn
+
+        from .livekit_turn import LiveKitTurnAnalyzer
+
+        smart_turn.SmartTurnAnalyzer = LiveKitTurnAnalyzer
+    if os.environ.get("REALTIME_REVERSIBLE_INTERRUPTIONS") == "1":
+        from . import floor
+
+        floor.install()
+    from . import llm_output
+
+    llm_output.install()
+
     engine_server.create_app = create_authenticated_app
     try:
         run_configured_command("serve", config)

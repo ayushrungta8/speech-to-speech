@@ -1,0 +1,49 @@
+schema_version: 1
+
+runtime:
+  server:
+    host: {env: REALTIME_HOST}
+    port: {env: REALTIME_PORT}
+
+blocks:
+  vad:
+    kind: vad
+    backend: silero
+    settings:
+      min_confident_speech_ms: 192
+      barge_in_min_confident_speech_ms: 160
+  transcription:
+    kind: stt
+    # Sends the whole turn after every pause. The streaming backend transcribes each
+    # short piece alone and joins the text, which loses words at the cuts.
+    backend: openai
+    settings:
+      openai_stt_base_url: {env: STT_BASE_URL}
+      openai_stt_api_key: {env: STT_API_KEY}
+      openai_stt_model: {env: STT_MODEL}
+      openai_stt_timeout: 12
+  inference:
+    kind: llm
+    backend: chat-completions
+    settings:
+      responses_api_base_url: {env: INFERENCE_BASE_URL}
+      responses_api_api_key: {env: INFERENCE_API_KEY}
+      model_name: {env: INFERENCE_MODEL}
+      responses_api_reasoning_effort: ""
+      responses_api_disable_thinking: false
+      stream_batch_sentences: 1
+  speech:
+    kind: tts
+    backend: openai
+    settings:
+      openai_tts_base_url: {env: SPEECH_BASE_URL}
+      openai_tts_api_key: {env: SPEECH_API_KEY}
+      openai_tts_model: {env: SPEECH_MODEL}
+      openai_tts_voice_override: {env: SPEECH_VOICE}
+      openai_tts_sample_rate: {env: SPEECH_SAMPLE_RATE}
+      openai_tts_response_format: pcm
+
+pipelines:
+  live:
+    options: {device: cpu}
+    stages: {vad: vad, stt: transcription, llm: inference, tts: speech}

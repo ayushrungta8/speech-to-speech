@@ -24,6 +24,9 @@ dependencies = [
     "websockets>=14",
 ]
 
+[project.optional-dependencies]
+livekit-turn = ["livekit-local-inference==0.3.2", "scipy"]
+
 [project.scripts]
 realtime-voice = "realtime_voice.server:serve"
 realtime-voice-probe = "realtime_voice.probes.realtime:main"
@@ -32,4 +35,4 @@ realtime-voice-probe = "realtime_voice.probes.realtime:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-realtime_voice = ["pipeline.yaml"]
+realtime_voice = ["pipeline.yaml", "pipeline-whole-turn.yaml"]
