@@ -18,8 +18,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import bot_results, confirm
-from .floor import Floor, PacedPlayer
+from . import bot_results, confirm, sounds
+from .filler import Filler
+from .floor import FILLER, Floor, PacedPlayer
 from .realtime_adapter import PCM_RATE, CallSession, PipelineBusy
 
 GEMINI_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -66,6 +67,10 @@ class GeminiSession:
         self.modality, = setup.get("generationConfig", {}).get("responseModalities", ["AUDIO"])
         if self.modality not in {"AUDIO", "TEXT"}:
             raise ValueError("Only AUDIO or TEXT response modality is supported")
+        # The speech service falls back to its default for a name it does not have.
+        speech = setup.get("generationConfig", {}).get("speechConfig") or {}
+        name = (speech.get("voiceConfig") or {}).get("prebuiltVoiceConfig", {}).get("voiceName") or ""
+        self.voice = str(name).strip().lower() or None
         self.active_response = False
         # Bot updates wait for a quiet moment. Each is (text, times already tried).
         self.updates = deque()
@@ -120,6 +125,18 @@ class GeminiSession:
 
         self.floor = Floor(PacedPlayer(send_audio, send_message), generating, cancel)
         Floor.registry[self.session.id] = self.floor
+        if os.environ.get("REALTIME_FILLERS") == "1" and self.modality == "AUDIO":
+            floor = self.floor
+
+            def blocked():
+                """Why a filler would be wrong now, if it would."""
+                if floor.speaking or floor.player.replying or floor.player.paused:
+                    return "someone is speaking"
+                if self.screened is not None or self.confirmation is not None and self.confirmation.held is not None:
+                    return "a confirmation is open"
+                return None
+
+            floor.filler = Filler(lambda pcm: floor.player.audio(pcm, FILLER), blocked, self.voice)
         return self.floor
 
     async def cancel_quietly(self):
@@ -172,6 +189,8 @@ class GeminiSession:
             ) + bot_results.INSTRUCTION
         if self.confirmation is not None and any(tool["name"] == "delegate" for tool in tools):
             instruction += confirm.INSTRUCTION
+        if self.modality == "AUDIO" and sounds.enabled(self.voice):
+            instruction += sounds.INSTRUCTION
         if self.modality == "AUDIO" and os.environ.get("S2S_VOICE_ENGLISH_ONLY") == "1":
             instruction += (
                 "\n\nThe spoken output language for this session is always English. "
@@ -182,6 +201,7 @@ class GeminiSession:
         await self.session.configure(
             instruction,
             tools, modality=self.modality.lower(), transcribe=self.input_transcription or self.confirmation is not None,
+            voice=self.voice,
         )
 
     async def audio(self, blob):
@@ -394,12 +414,13 @@ class GeminiSession:
         """Pass on a piece of the reply's audio or caption."""
         self.response_had_words = True
         if event["type"] == "output_transcript_delta":
-            self.said += event["delta"]
+            words = sounds.hidden(event["delta"])
+            self.said += words
             if self.floor is not None:
-                self.floor.reply_text += event["delta"]
-            if not self.output_transcription:
+                self.floor.reply_text += words
+            if not self.output_transcription or not words:
                 return
-            content = {"outputTranscription": {"text": event["delta"]}}
+            content = {"outputTranscription": {"text": words}}
             if self.floor is not None:
                 # Keep captions in step with paced speech.
                 self.floor.player.message(content)
@@ -408,6 +429,8 @@ class GeminiSession:
             self.response_had_audio = True
             pcm = event["pcm"]
             if self.floor is not None:
+                if self.floor.filler is not None:
+                    self.floor.filler.cancel()
                 self.floor.player.audio(pcm, event.get("item_id"))
                 return
             # The remote player can still be draining PCM after response.done.
@@ -520,6 +543,8 @@ class GeminiSession:
                 }]}})
             elif kind == "response_finished":
                 self.active_response = False
+                if self.floor is not None and self.floor.filler is not None:
+                    self.floor.filler.note("You", self.said)
                 if self.interrupted:
                     self.screened = None
                 await self.release_screened(websocket)

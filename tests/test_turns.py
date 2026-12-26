@@ -499,3 +499,9 @@ def test_unreadable_request_keeps_the_call_and_is_not_repeated_forever(arguments
         await call.silent()
         assert call.sent_requests() == []
     scenario()
+
+
+def test_reads_the_voice_asked_for():
+    setup = {"generationConfig": {"speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": " M02 "}}}}}
+    assert gemini_live.GeminiSession(None, setup).voice == "m02"
+    assert gemini_live.GeminiSession(None, {}).voice is None

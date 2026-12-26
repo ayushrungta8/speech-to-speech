@@ -92,7 +92,7 @@ class CallSession:
         except BrokenResourceError as error:
             raise OSError("Call session closed") from error
 
-    async def configure(self, instructions, tools, *, modality, transcribe):
+    async def configure(self, instructions, tools, *, modality, transcribe, voice=None):
         await self._send("session.update", session={
             "type": "realtime", "instructions": instructions,
             "output_modalities": [modality], "tool_choice": "auto", "tools": tools,
@@ -100,7 +100,7 @@ class CallSession:
                                 "transcription": {"model": "whisper-1"} if transcribe else None,
                                 "turn_detection": {"type": "server_vad", "create_response": True,
                                                    "interrupt_response": False}},
-                      "output": {"format": {"type": "audio/pcm", "rate": PCM_RATE}}},
+                      "output": {"format": {"type": "audio/pcm", "rate": PCM_RATE}, **({"voice": voice} if voice else {})}},
         })
         async with asyncio.timeout(5):
             async for event in self.output:

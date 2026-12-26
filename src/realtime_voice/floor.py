@@ -16,6 +16,8 @@ SUSTAINED_SPEECH_SECONDS = 0.9
 UNDECIDED_SECONDS = 2.5
 CANCEL_SECONDS = 1.0
 TRANSCRIPT_SECONDS = 15.0
+# Marks audio that is not part of any reply.
+FILLER = "filler"
 
 ACKNOWLEDGMENT = "|".join((
     "i see", "got it", "all right", "of course", "makes sense",
@@ -42,14 +44,14 @@ class PacedPlayer:
         self.ready = asyncio.Event()
         self.paused = False
         self.sending = False
-        self.client_end = 0.0
+        self.client_end = self.reply_end = 0.0
         self.sent = {}
         self.fade_in = self.fade_out = False
 
     def audio(self, pcm, item_id=None):
         for start in range(0, len(pcm), SLICE_BYTES):
             self.queue.append((pcm[start:start + SLICE_BYTES], item_id))
-        if item_id is not None:
+        if item_id not in (None, FILLER):
             self.sent.setdefault(item_id, 0)
         self.ready.set()
 
@@ -60,6 +62,15 @@ class PacedPlayer:
     @property
     def playing(self):
         return self.sending or any(isinstance(item, bytes) for item, _ in self.queue) or monotonic() < self.client_end
+
+    @property
+    def replying(self):
+        """Like playing, but a filler does not count."""
+        return (self.sending or monotonic() < self.reply_end
+                or any(isinstance(item, bytes) and item_id != FILLER for item, item_id in self.queue))
+
+    def drop_filler(self):
+        self.queue = deque(entry for entry in self.queue if entry[1] != FILLER)
 
     def unplayed_seconds(self):
         queued = sum(len(item) for item, _ in self.queue if isinstance(item, bytes)) / 2 / RATE
@@ -88,7 +99,7 @@ class PacedPlayer:
             unplayed = max(0.0, unplayed - seconds)
         self.queue = deque(({"turnComplete": True}, None) for item, _ in self.queue
                            if isinstance(item, dict) and item.get("turnComplete"))
-        self.sent, self.client_end = {}, 0.0
+        self.sent, self.client_end, self.reply_end = {}, 0.0, 0.0
         self.paused = self.fade_in = self.fade_out = False
         self.ready.set()
         return heard
@@ -128,7 +139,9 @@ class PacedPlayer:
                 item, self.fade_in = self._ramp(item, 0, 1), False
             seconds = len(item) / 2 / RATE
             self.client_end = max(self.client_end, monotonic()) + seconds
-            if item_id is not None and not replay:
+            if item_id != FILLER:
+                self.reply_end = self.client_end
+            if item_id not in (None, FILLER) and not replay:
                 self.sent[item_id] = self.sent.get(item_id, 0) + len(item) // 2
             self.sending = True
             try:
@@ -152,6 +165,7 @@ class Floor:
         self.cancel_deadline = 0.0
         self.unplayed_seconds = 0.0
         self.service = self.conn_id = None
+        self.filler = None
         self.open_turn, self.open_until = None, float("inf")
 
     def user_has_floor(self):
@@ -167,7 +181,7 @@ class Floor:
         return state.in_response or bool(state.pending_response_keys - ({hidden.response_key} if hidden else set()))
 
     def busy(self):
-        return self.player.playing or self.generating()
+        return self.player.replying or self.generating()
 
     def close(self):
         self._stop_timer()
@@ -186,6 +200,9 @@ class Floor:
 
     def speech_started(self, turn_id):
         self.speaking = True
+        if self.filler is not None:
+            self.filler.cancel()
+            self.player.drop_filler()
         self.unplayed_seconds = self.player.unplayed_seconds()
         if self.busy():
             self.turns.add(turn_id)
@@ -244,7 +261,8 @@ def install():
     from openai.types.realtime import ConversationItemTruncateEvent
     from speech_to_speech.api.openai_realtime.service import RealtimeService
     from speech_to_speech.pipeline.events import (
-        SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent, TranscriptionFailedEvent,
+        PartialTranscriptionEvent, SpeechStartedEvent, SpeechStoppedEvent, TranscriptionCompletedEvent,
+        TranscriptionFailedEvent,
     )
     from speech_to_speech.pipeline.speculative_turns import TurnOutputHeld
 
@@ -257,6 +275,8 @@ def install():
         floor.service, floor.conn_id = service, conn_id
         if service._is_stale_turn_event(event):
             return dispatch(service, conn_id, event)
+        if isinstance(event, PartialTranscriptionEvent) and floor.filler is not None:
+            floor.filler.partial(event.delta)
         if isinstance(event, SpeechStartedEvent):
             floor.speech_started(event.turn_id)
             floor.open_turn, floor.open_until = event.turn_id, float("inf")
@@ -281,6 +301,11 @@ def install():
                 logger.info("Overlap: kept only heard speech for %d item(s)", len(floor.heard))
                 floor.heard = None
                 floor.turns.discard(event.turn_id)
+        # The call only hears of a transcript once the reply starts, which is too late for a filler.
+        if isinstance(event, TranscriptionCompletedEvent) and floor.filler is not None:
+            text = event.transcript
+            if text.strip() and not is_acknowledgment(text):
+                floor.filler.final(text, event.turn_id)
         events = dispatch(service, conn_id, event)
         if isinstance(event, (TranscriptionCompletedEvent, TranscriptionFailedEvent)) and event.turn_id == floor.open_turn:
             floor.open_turn = None

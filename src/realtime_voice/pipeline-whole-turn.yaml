@@ -39,7 +39,7 @@ blocks:
       openai_tts_base_url: {env: SPEECH_BASE_URL}
       openai_tts_api_key: {env: SPEECH_API_KEY}
       openai_tts_model: {env: SPEECH_MODEL}
-      openai_tts_voice_override: {env: SPEECH_VOICE}
+      openai_tts_voice: {env: SPEECH_VOICE}
       openai_tts_sample_rate: {env: SPEECH_SAMPLE_RATE}
       openai_tts_response_format: pcm
 

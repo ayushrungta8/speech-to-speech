@@ -4,8 +4,9 @@ import json
 import os
 import re
 
-from .bot_results import is_update
+from .bot_results import is_update, with_running
 from .confirm import is_yes
+from .sounds import OPEN, TAG, tidy
 
 CODE = re.compile(r"[\[{]|<[\w/|｜]|```|\b\w+_\w+\(|\bdelegate\(|\btool_?(?:call|code)\b", re.I)
 NOT_DONE = "Sorry, that did not go through. Could you ask me again?"
@@ -14,7 +15,8 @@ PASSING_ON = "Okay, I'm on it."
 
 def clean(text):
     """Return the speakable text before any tool code, and whether there was some."""
-    found = CODE.search(text)
+    text = tidy(text)
+    found = CODE.search(TAG.sub(lambda tag: "x" * len(tag[0]), text))
     return (text[:found.start()].rstrip(" `*"), True) if found else (text, False)
 
 
@@ -29,7 +31,7 @@ def without_tool_code(events, answers_yes=lambda: False):
 
     def speakable(final):
         nonlocal sent, blocked
-        text, found = clean(seen)
+        text, found = clean(seen if final else OPEN.sub("", seen))
         blocked = blocked or found
         # The last word may be the start of tool code, so it waits for the next one.
         end = len(text) if final or found else max(text.rfind(" "), text.rfind("\n")) + 1
@@ -43,7 +45,7 @@ def without_tool_code(events, answers_yes=lambda: False):
             yield TextDelta(text=" " + NOT_DONE)
             text = f"{text} {NOT_DONE}".strip()
         if message is not None and text.strip():
-            yield message if not blocked else AssistantMessage(
+            yield message if not blocked and text == seen else AssistantMessage(
                 content=[message.content[0].model_copy(update={"text": text})])
         message = None
 
@@ -144,7 +146,7 @@ def install():
         self.answers_yes = answers_yes(api_input)
         if self.stream and (text := pending_read_back(api_input)):
             return FixedReply(text)
-        return request(self, api_input, optional_kwargs, client=client)
+        return request(self, with_running(api_input), optional_kwargs, client=client)
 
     def _iter_stream_events(self, api_response):
         return without_tool_code(stream(self, api_response), lambda: getattr(self, "answers_yes", False))

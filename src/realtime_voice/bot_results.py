@@ -1,5 +1,7 @@
 """Read what the client reports about work it passed to a bot."""
 
+import json
+
 # Later results arrive as client turns that start with one of these.
 UPDATE_PREFIXES = ("[Mochi update]", "[OpenMausBot]")
 OPENMAUS_WORKING = "You are working on the request now. Nothing is done until the result comes back; do not guess it."
@@ -17,6 +19,11 @@ INSTRUCTION = (
     "the outcome is unknown, say you do not know whether it went through and offer to check. Never call that a failure, "
     "and never offer to retry before checking, because the action could happen twice. "
     "Never read raw error text aloud, and never put it in a delegate request."
+)
+
+RUNNING = (
+    "[Request status, not said by the user] Still running: {requests}. Each result will arrive on its own, so do not "
+    "send a running request again unless the user asks for that. New requests can still be sent as usual."
 )
 
 
@@ -46,3 +53,54 @@ def explain(response):
     if REFUSED in text:
         return {**response, "status": "not_sent", "result": BUSY}
     return {**response, "status": "failed"}
+
+
+def short_request(request):
+    """Shorten a request the way Mochi names it in an update."""
+    line = " ".join(request.split()).rstrip(".!?")
+    return line if len(line) <= 80 else line[:79].rstrip() + "…"
+
+
+def running(messages):
+    """The requests a bot has accepted in this conversation and not yet reported on."""
+    requests, names, opened = {}, set(), {}
+    for message in messages:
+        content = message.get("content")
+        for call in message.get("tool_calls") or ():
+            try:
+                requests[call["id"]] = str(json.loads(call["function"]["arguments"])["request"])
+            except (KeyError, TypeError, ValueError):
+                continue
+        if message.get("role") == "tool" and message.get("tool_call_id") in requests:
+            try:
+                accepted = is_receipt(json.loads(content))
+            except (TypeError, ValueError):
+                accepted = False
+            if accepted:
+                call_id = message["tool_call_id"]
+                opened[call_id] = requests[call_id]
+                names.add(short_request(requests[call_id]))
+        elif message.get("role") == "user" and isinstance(content, str) and is_update(content) and ". Result: " in content:
+            title = content.split(". Result: ", 1)[0]
+            named = [name for name in names if title.endswith(": " + name)]
+            settled = [call_id for call_id, request in opened.items() if short_request(request) in named]
+            # The words sent can differ from the model's. With one request open, there is no doubt which it was.
+            if not named and len(opened) == 1:
+                settled = list(opened)
+            for call_id in settled[:1]:
+                del opened[call_id]
+    return list(opened.values())
+
+
+def with_running(messages):
+    """Add the running requests to the user's newest words, where a model weighs them against the new ask."""
+    requests = running(messages)
+    if not requests:
+        return messages
+    note = RUNNING.format(requests="; ".join(json.dumps(request, ensure_ascii=False) for request in requests))
+    for index in range(len(messages) - 1, -1, -1):
+        content = messages[index].get("content")
+        if messages[index].get("role") != "user" or not isinstance(content, str) or is_update(content):
+            continue
+        return [*messages[:index], {**messages[index], "content": f"{content}\n\n{note}"}, *messages[index + 1:]]
+    return messages
