@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Chooses what writes down English for normal calls, dictation and the discussion page: Gemma, or Cohere as before.
+set -euo pipefail
+FLAG=/etc/realtime-voice/cohere-on
+DROP=/etc/systemd/system/realtime-voice-dictation.service.d/90-gemma.conf
+[ "${1:-}" = gemma ] || [ "${1:-}" = cohere ] || { echo "Use: listen-use gemma|cohere"; exit 2; }
+if [ -n "$(ss -tnH state established '( sport = :18770 or sport = :18774 or sport = :18791 )')" ]; then
+  echo "A call is running. Try again when it has ended."; exit 1
+fi
+if [ "$1" = gemma ]; then
+  rm -f $FLAG
+  install -D -m 644 /usr/local/share/listen-gemma.conf $DROP
+  systemctl start realtime-voice-listen
+else
+  touch $FLAG; rm -f $DROP
+fi
+systemctl daemon-reload
+if [ "$1" = gemma ]; then systemctl stop realtime-voice-cohere-asr; else systemctl start realtime-voice-cohere-asr; fi
+systemctl restart realtime-voice-dictation
+# Stopping Cohere also stops its adapter, which the older voice address still uses to reach the dictation service.
+systemctl start realtime-voice-cohere-bridge
+for _ in $(seq 40); do curl -s -o /dev/null --max-time 1 http://127.0.0.1:19803/health && break; sleep 0.5; done
+echo "English is now written down by: $1"

@@ -5,6 +5,9 @@ endpoints**. Realtime Voice handles audio sessions, turn-taking, interruptions,
 and tool round trips. You choose where the models run, which providers to use,
 and which model IDs to send. The backend endpoints can be local or hosted.
 
+One complete setup built on this, with Hindi and English calls, is described in
+[docs/speech-pipeline.md](docs/speech-pipeline.md).
+
 ## Quick start
 
 Use Python 3.12 or later and Git. Have the three endpoints running before you

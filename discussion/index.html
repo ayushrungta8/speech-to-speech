@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,"><title>Discussion test</title>
+<style>
+:root{color-scheme:dark;--card:#121214;--line:#242428;--dim:#96969e;--text:#ededf0;--accent:#8fb8ff}
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:680px;margin:0 auto;padding:24px 16px calc(24px + env(safe-area-inset-bottom))}
+h1{font-size:16px;font-weight:600;margin:0 0 20px}
+small{font-size:13px;color:var(--dim)}
+textarea,select{width:100%;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px;font:inherit}
+textarea{resize:vertical;min-height:76px}
+button{font:inherit;color:var(--text);background:#1d1d21;border:1px solid var(--line);border-radius:12px;padding:10px 16px;min-height:44px;cursor:pointer}
+button.main{background:var(--accent);color:#081226;border-color:transparent;font-weight:600}
+button.end{background:#c93c34;color:#fff;border-color:transparent;font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-top:12px;overflow-wrap:anywhere}
+.settings{margin:28px 0 20px;display:grid;gap:12px}
+label small{display:block;margin-bottom:4px}
+details{margin-top:12px}summary{cursor:pointer;font-size:13px;color:var(--dim);padding:6px 0}
+.brief{white-space:pre-wrap;font-size:13px;color:#c9c9cf;max-height:50vh;overflow:auto}
+.brief a{color:var(--accent);display:block}
+.bar{position:sticky;top:0;background:#000;padding:16px 0 12px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:12px}
+#state{font-weight:600}
+.line{margin:16px 0;overflow-wrap:anywhere}.line.you{color:var(--dim)}
+.note{font-size:13px;color:var(--dim);margin:12px 0}
+#error{color:#ff9d96}
+[hidden]{display:none!important}
+</style></head><body><main>
+<section id="home">
+  <h1>Discussion test</h1>
+  <textarea id="topic" aria-label="Topic" placeholder="What do you want to discuss? Add an angle if you have one."></textarea>
+  <div class="row"><button class="main" id="prepare">Prepare</button><small>Takes a minute or two</small></div>
+  <p id="error" role="alert"></p>
+  <div class="settings">
+    <label><small>You speak</small><select id="listen"><option value="hinglish">Hinglish</option><option value="english">English</option></select></label>
+    <label><small>Voice</small><select id="voice"><option value="tanushree">Tanushree</option><option value="nivedita">Nivedita</option><option value="vrinda">Vrinda (Hindi only)</option></select></label>
+  </div>
+  <div id="topics"></div>
+</section>
+<section id="call" hidden>
+  <div class="bar"><div><div id="state" role="status">Connecting</div><small id="stats"></small></div>
+  <div class="row" style="margin:0"><button id="mute" aria-pressed="false">Mute</button><button class="end" id="end">End</button></div></div>
+  <div id="log"></div>
+</section>
+</main>
+<script>
+if(location.search)history.replaceState(null,"","/");
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n};
+for(const id of["voice","listen"]){const v=localStorage.getItem(id+"4");if(v&&[...$(id).options].some(o=>o.value===v))$(id).value=v;$(id).onchange=()=>localStorage.setItem(id+"4",$(id).value)}
+
+let asking=0;
+// The voice is always loaded, except just after a restart.
+async function voiceReady(say){
+  const me=++asking,from=Date.now();
+  for(;;){
+    let r;try{const f=await fetch("/api/voice",{method:"POST"});r=await f.json();if(!f.ok)r={error:r.detail}}catch{r={}}
+    if(me!==asking)return false;
+    if(r.ready)return true;
+    const s=Math.round((Date.now()-from)/1000);
+    if(r.error||s>240)throw new Error(r.error||"The voice is taking too long to load. Try again.");
+    say(s);await new Promise(x=>setTimeout(x,1500));if(me!==asking)return false;
+  }
+}
+let shown="",timer;
+async function refresh(){
+  clearTimeout(timer);
+  try{
+    const r=await fetch("/api/topics");if(!r.ok)throw 0;
+    const list=await r.json(),now=JSON.stringify(list);
+    if(now!==shown){shown=now;draw(list)}
+    if(list.some(t=>t.state==="preparing"))timer=setTimeout(refresh,1500);
+  }catch{timer=setTimeout(refresh,5000)}
+}
+function draw(list){
+  const box=$("topics");box.textContent="";
+  for(const t of list){
+    const c=el("div","card");c.append(el("div","",t.topic));
+    if(t.state==="preparing")c.append(el("small","",t.doing||"Preparing"));
+    if(t.state==="failed"){
+      c.append(el("small","","Preparing failed: "+t.error));
+      const x=el("button","","Remove"),r=el("div","row");x.onclick=async()=>{await fetch("/api/topics/"+t.id,{method:"DELETE"});refresh()};r.append(x);c.append(r)}
+    if(t.state==="ready"){
+      c.append(el("small","",`${t.words.toLocaleString()} words of notes, ${t.sourceCount} sources, prepared in ${t.seconds}s`));
+      const row=el("div","row"),start=el("button",t.turns?"":"main",t.turns?"Start again":"Start call");
+      start.onclick=()=>begin(t,false);
+      if(t.turns){const go=el("button","main","Continue");go.onclick=()=>begin(t,true);row.append(go)}
+      row.append(start);c.append(row);
+      const d=el("details");d.append(el("summary","","Read the notes"));
+      d.ontoggle=async()=>{if(!d.open||d.children.length>1)return;const f=await(await fetch("/api/topics/"+t.id)).json();
+        const b=el("div","brief",f.brief+"\n\nSources\n");
+        for(const s of f.sources){if(!/^https?:/.test(s.url))continue;const a=el("a","",s.title);a.href=s.url;a.target="_blank";a.rel="noopener noreferrer";b.append(a)}
+        d.append(b)};
+      c.append(d);
+    }
+    box.append(c);
+  }
+}
+$("prepare").onclick=async()=>{
+  $("error").textContent="";$("prepare").disabled=true;
+  try{
+    const r=await fetch("/api/topics",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({topic:$("topic").value})});
+    if(r.ok)$("topic").value="";else $("error").textContent=(await r.json()).detail;
+  }catch{$("error").textContent="Could not reach the server."}
+  $("prepare").disabled=false;refresh();
+};
+
+const WORKLET=`registerProcessor("mic",class extends AudioWorkletProcessor{
+  constructor(){super();this.buf=[];this.pos=0;this.sum=0;this.n=0}
+  process(inputs){const x=inputs[0][0];if(!x)return true;const step=sampleRate/16000;
+    // Average each step so that high sounds do not fold into speech.
+    for(const v of x){this.sum+=v;this.n++;this.pos++;
+      if(this.pos>=step){this.pos-=step;this.buf.push(this.sum/this.n);this.sum=this.n=0}}
+    while(this.buf.length>=640){const part=this.buf.splice(0,640),out=new Int16Array(640);
+      for(let i=0;i<640;i++)out[i]=Math.max(-1,Math.min(1,part[i]))*32767;
+      this.port.postMessage(out.buffer,[out.buffer])}
+    return true}
+})`;
+let c=null;
+const setState=s=>{$("state").textContent=s};
+function b64(buf){let s="";for(const b of new Uint8Array(buf))s+=String.fromCharCode(b);return btoa(s)}
+const atEnd=()=>innerHeight+scrollY>document.body.scrollHeight-160,toEnd=()=>scrollTo(0,document.body.scrollHeight);
+function line(cls,text){const stay=atEnd(),n=el("div",cls,text);$("log").append(n);if(stay)toEnd();return n}
+
+async function begin(t,resume){
+  if(c)return;
+  const me=c={t,muted:false,started:Date.now(),delays:[],sources:new Set(),next:0,retries:0};
+  $("home").hidden=true;$("call").hidden=false;$("log").textContent="";$("stats").textContent="";
+  $("mute").textContent="Mute";$("mute").setAttribute("aria-pressed","false");setState("Connecting");
+  try{
+    me.ctx=new AudioContext();me.ctx.resume();
+    me.mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
+    if(c!==me){me.mic.getTracks().forEach(x=>x.stop());return}
+    await me.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET],{type:"text/javascript"})));
+    const src=me.ctx.createMediaStreamSource(me.mic),node=new AudioWorkletNode(me.ctx,"mic"),quiet=me.ctx.createGain();
+    quiet.gain.value=0;src.connect(node).connect(quiet).connect(me.ctx.destination);
+    node.port.onmessage=e=>{
+      if(!me.live||me.ws.readyState!==1)return;
+      // Remember when the user was last heard, to time the wait. Ignore the mic while a reply plays.
+      if(!me.muted&&!me.sources.size){const x=new Int16Array(e.data);let sum=0;for(const v of x)sum+=v*v;
+        if(Math.sqrt(sum/x.length)>500)me.heard=performance.now()}
+      const pcm=me.muted?new ArrayBuffer(e.data.byteLength):e.data;
+      me.ws.send(JSON.stringify({realtimeInput:{audio:{mimeType:"audio/pcm;rate=16000",data:b64(pcm)}}}));
+    };
+  }catch(e){if(c!==me)return;hang();$("error").textContent=e.name==="NotAllowedError"?"Allow the microphone for this page, then start again.":"Could not start audio: "+e.message;return}
+  lock();
+  try{if(!await voiceReady(s=>{if(c===me)setState(`Loading the voice, ${s}s`)})||c!==me)return}
+  catch(e){if(c===me){hang();$("error").textContent=e.message}return}
+  me.started=Date.now();setState("Connecting");
+  me.clock=setInterval(()=>{const s=Math.floor((Date.now()-me.started)/1000);
+    const d=[...me.delays].sort((a,b)=>a-b),mid=d.length?`, usual wait ${d[d.length>>1].toFixed(1)}s`:"";
+    $("stats").textContent=`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}${mid}`},1000);
+  connect(me,resume);
+}
+async function lock(){const me=c;try{if(me)me.wake=await navigator.wakeLock.request("screen")}catch{}}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&c){lock();c.ctx?.resume()}});
+function connect(me,resume){
+  const q=new URLSearchParams({voice:$("voice").value,listen:$("listen").value,resume});
+  const ws=me.ws=new WebSocket(`wss://${location.host}/call/${me.t.id}?${q}`);
+  ws.onmessage=e=>{if(c===me&&me.ws===ws)handle(me,JSON.parse(e.data),resume)};
+  ws.onclose=e=>{
+    if(c!==me||me.ws!==ws)return;
+    me.live=false;silence(me);me.bot=null;
+    if(e.code===1008||me.retries>=6){hang();$("error").textContent=e.reason||"The call dropped. Press Continue to pick it up.";return}
+    // A call that never connected has nothing to pick up yet.
+    const again=resume||!!me.opened;
+    me.retries++;setState("Reconnecting");setTimeout(()=>{if(c===me)connect(me,again)},Math.min(500*2**me.retries,8000));
+  };
+}
+function silence(me){for(const s of me.sources)try{s.stop()}catch{}me.sources.clear();me.next=0}
+function idle(me){if(c===me&&me.live&&!me.sources.size&&!me.waiting)setState(me.muted?"Muted":"Listening")}
+function play(me,data){
+  const raw=atob(data),n=raw.length>>1;if(!n)return;
+  const buf=me.ctx.createBuffer(1,n,24000),out=buf.getChannelData(0);
+  for(let i=0;i<n;i++){let v=raw.charCodeAt(2*i)|raw.charCodeAt(2*i+1)<<8;if(v>32767)v-=65536;out[i]=v/32768}
+  const s=me.ctx.createBufferSource();s.buffer=buf;s.connect(me.ctx.destination);
+  const at=Math.max(me.ctx.currentTime+.03,me.next);s.start(at);me.next=at+buf.duration;
+  me.sources.add(s);s.onended=()=>{me.sources.delete(s);setTimeout(()=>idle(me),250)};
+}
+const OPEN="[The call has just connected. In two short sentences, open the discussion with one interesting angle or claim, then let the user respond.]";
+function handle(me,m,resumed){
+  if(m.setupComplete){
+    me.live=true;me.retries=0;me.waiting=false;idle(me);
+    if(resumed)line("note","Picked up where you left off");
+    else{me.opened=true;me.ws.send(JSON.stringify({clientContent:{turns:[{role:"user",parts:[{text:OPEN}]}],turnComplete:true}}))}
+    return}
+  if("searching" in m){me.waiting=true;setState("Searching");me.note=line("note","Searching: "+m.searching);return}
+  if(m.search){if(me.note)me.note.textContent=`Searched: ${m.search.query} (${m.search.ok?m.search.seconds+"s":"failed"})`;return}
+  const s=m.serverContent;if(!s)return;
+  if(s.interrupted){silence(me);me.bot=null;me.waiting=false;idle(me)}
+  if(s.inputTranscription?.text){me.bot=null;line("line you",s.inputTranscription.text);me.waiting=!me.sources.size;if(me.waiting)setState("Thinking")}
+  for(const p of s.modelTurn?.parts||[])if(p.inlineData?.data){
+    if(me.heard&&!me.sources.size){const d=(performance.now()-me.heard)/1000;if(d<15)me.delays.push(d);me.heard=0}
+    me.waiting=false;setState("Speaking");play(me,p.inlineData.data)}
+  if(s.outputTranscription?.text){const stay=atEnd();if(!me.bot)me.bot=line("line","");{const w=s.outputTranscription.text;me.bot.textContent+=(/[.!?।]$/.test(me.bot.textContent)&&/^[\p{L}\p{N}]/u.test(w)?" ":"")+w}if(stay)toEnd()}
+  if(s.turnComplete){me.bot=null;me.waiting=false;idle(me)}
+}
+function hang(){
+  const me=c;c=null;asking++;if(!me)return;
+  clearInterval(me.clock);me.ws?.close();silence(me);me.mic?.getTracks().forEach(t=>t.stop());me.ctx?.close();me.wake?.release?.();
+  $("call").hidden=true;$("home").hidden=false;$("error").textContent="";shown="";setTimeout(refresh,400);
+}
+$("end").onclick=hang;
+$("mute").onclick=()=>{if(!c)return;c.muted=!c.muted;$("mute").textContent=c.muted?"Unmute":"Mute";$("mute").setAttribute("aria-pressed",c.muted);idle(c)};
+refresh();
+</script></body></html>

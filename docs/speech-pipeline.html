@@ -1,0 +1,43 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><link href="https://fonts.googleapis.com/css2?family=Shantell+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+<style>:root{--g:#0a9860;--o:#e06a12;--b:#4465e9;--v:#a55ce0;--k:#8b95a0}
+.w{overflow-x:auto}svg{display:block;width:100%;min-width:620px;height:auto}
+text{font-family:"Shantell Sans","Comic Sans MS",cursive;fill:var(--foreground);font-size:14.5px;text-anchor:middle}
+.h{font-weight:700;font-size:18px}.l{font-size:14px;paint-order:stroke;stroke:var(--background);stroke-width:6px;stroke-linejoin:round}
+.t{font-weight:700;font-size:14px}</style></head><body><div class="w">
+<svg id="s" viewBox="0 0 728 836" role="img" aria-label="Your voice goes to the call engine, Gemma turns it into text, DeepSeek decides the reply, Maya speaks it. Requests to Mochi bots go through a safety check."></svg></div>
+<script>
+const s=document.getElementById('s'),N='http://www.w3.org/2000/svg';let q=7;const r=n=>((q=(q*16807)%2147483647)/2147483647-.5)*n;
+function el(t,a,x){const e=document.createElementNS(N,t);for(const k in a)e.setAttribute(k,a[k]);if(x)e.textContent=x;s.append(e);return e}
+const line=(d,c)=>el('path',{d,style:`fill:none;stroke:${c};stroke-width:3;stroke-linecap:round;stroke-linejoin:round`});
+function box(x,y,w,h,c,head,lines,tag){const R=14,p=()=>r(4);
+ const d=`M${x+R} ${y+p()}Q${x+w/2} ${y+p()} ${x+w-R} ${y+p()}Q${x+w} ${y} ${x+w+p()} ${y+R}Q${x+w+p()} ${y+h/2} ${x+w+p()} ${y+h-R}Q${x+w} ${y+h} ${x+w-R} ${y+h+p()}Q${x+w/2} ${y+h+p()} ${x+R} ${y+h+p()}Q${x} ${y+h} ${x+p()} ${y+h-R}Q${x+p()} ${y+h/2} ${x+p()} ${y+R}Q${x} ${y} ${x+R+2} ${y+p()}Z`;
+ el('path',{d,style:`fill:color-mix(in srgb,${c} 17%,var(--background));stroke:${c};stroke-width:3;stroke-linejoin:round`});
+ const n=lines.length+(tag?1:0);let ty=y+h/2-(n*20)/2+6;el('text',{x:x+w/2,y:ty,class:'h'},head);
+ lines.forEach(l=>el('text',{x:x+w/2,y:ty+=20},l));if(tag)el('text',{x:x+w/2,y:ty+=21,class:'t',style:`fill:color-mix(in srgb,${c} 75%,var(--foreground))`},tag)}
+function arrow(x1,y1,x2,y2,bend=0,c='var(--foreground)'){const L=Math.hypot(x2-x1,y2-y1),mx=(x1+x2)/2-(y2-y1)/L*bend,my=(y1+y2)/2+(x2-x1)/L*bend;
+ line(`M${x1} ${y1}Q${mx} ${my} ${x2} ${y2}`,c);const a=Math.atan2(y2-my,x2-mx),h=o=>`${x2-12*Math.cos(a+o)} ${y2-12*Math.sin(a+o)}`;line(`M${h(.55)}L${x2} ${y2}L${h(-.55)}`,c)}
+const lab=(x,y,t,a='middle')=>t.split('|').forEach((l,i)=>el('text',{x,y:y+i*17,class:'l',style:`text-anchor:${a}`},l));
+const G='var(--g)',O='var(--o)',B='var(--b)',V='var(--v)',K='var(--k)';
+box(14,14,150,84,K,'Mac dictation',['only needs ears']);
+box(200,14,230,84,B,'Mochi call',['you talk to a bot']);
+box(476,14,238,84,B,'Discussion page',['you talk about a topic']);
+arrow(300,102,300,172,3);arrow(332,172,332,102,3);arrow(580,102,580,172,-3);arrow(612,172,612,102,-3);
+lab(290,142,'your voice','end');lab(342,142,'reply','start');lab(570,142,'your voice','end');lab(622,142,'reply','start');
+box(150,176,564,96,K,'Call engine',['Notices when you start, stop or interrupt.','Runs steps 1, 2 and 3. Mochi and the page each have a copy.']);
+arrow(66,102,66,372,-4);
+arrow(168,276,168,372,3);arrow(200,372,200,276,3);lab(160,328,'sound','end');lab(208,328,'words','start');
+arrow(348,276,348,372,3);arrow(380,372,380,276,3);lab(340,328,'words','end');lab(388,328,'reply','start');
+arrow(584,276,584,372,3);arrow(616,372,616,276,3);lab(576,328,'reply','end');lab(624,328,'speech','start');
+box(14,376,216,136,G,'1. Ears: Gemma',['Hindi + English to text','Uses your word list','Backup: Nemotron (English)'],'free, your graphics card');
+box(262,376,204,136,O,'2. Brain: DeepSeek',['Decides what to say,','or asks a bot to do it'],'paid, OpenRouter');
+box(498,376,216,136,G,'3. Voice: Maya',['Speaks Hinglish','Page backup: Gemini (paid)'],'free, your graphics card');
+arrow(364,516,364,612,3);lab(374,552,'needs a bot|(Mochi only)','start');
+box(262,616,204,146,V,'Safety check',['Lookups go straight on.','Changes are read back','and wait for your yes.']);
+arrow(258,690,212,690,3);
+box(14,616,194,146,B,'Mochi bot',['Any Mochi bot','does the real work:','email, tasks, calendar']);
+arrow(120,612,276,516,-14);lab(166,548,'result','end');
+box(520,616,194,146,B,'Topic notes',['Researched by DeepSeek','before you start','(page only)']);
+arrow(606,612,450,516,14);lab(566,548,'background','start');
+el('path',{d:'M40 800h22',style:'stroke:var(--g);stroke-width:12;stroke-linecap:round'});el('text',{x:78,y:805,style:'text-anchor:start'},'runs on your own server, free');
+el('path',{d:'M400 800h22',style:'stroke:var(--o);stroke-width:12;stroke-linecap:round'});el('text',{x:438,y:805,style:'text-anchor:start'},'cloud, costs money');
+</script></body></html>

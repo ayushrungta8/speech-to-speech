@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<link rel="icon" href="data:,"><title>Dictation test</title>
+<style>
+:root{color-scheme:dark;--card:#121214;--line:#242428;--dim:#96969e;--text:#ededf0;--accent:#8fb8ff}
+*{box-sizing:border-box}
+body{margin:0;background:#000;color:var(--text);font:16px/1.5 system-ui,sans-serif}
+main{max-width:680px;margin:0 auto;padding:24px 16px calc(24px + env(safe-area-inset-bottom))}
+h1{font-size:16px;font-weight:600;margin:0 0 20px}
+small{font-size:13px;color:var(--dim)}
+textarea,select{width:100%;background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px;font:inherit}
+textarea{resize:vertical;min-height:76px}
+button{font:inherit;color:var(--text);background:#1d1d21;border:1px solid var(--line);border-radius:12px;padding:10px 16px;min-height:44px;cursor:pointer}
+button.main{background:var(--accent);color:#081226;border-color:transparent;font-weight:600}
+button.end{background:#c93c34;color:#fff;border-color:transparent;font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;align-items:center}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-top:12px;overflow-wrap:anywhere}
+.settings{margin:28px 0 20px}
+label small{display:block;margin-bottom:4px}
+details{margin-top:12px}summary{cursor:pointer;font-size:13px;color:var(--dim);padding:6px 0}
+.brief{white-space:pre-wrap;font-size:13px;color:#c9c9cf;max-height:50vh;overflow:auto}
+.brief a{color:var(--accent);display:block}
+.bar{position:sticky;top:0;background:#000;padding:16px 0 12px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:12px}
+#state{font-weight:600}
+.line{margin:16px 0;overflow-wrap:anywhere}.line.you{color:var(--dim)}
+.note{font-size:13px;color:var(--dim);margin:12px 0}
+#error{color:#ff9d96}
+[hidden]{display:none!important}
+#read{font-size:19px;line-height:1.65;margin:0}
+.top{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+audio{width:100%;margin-top:12px}
+.text{margin:8px 0 0}
+</style></head><body><main>
+<h1>Dictation test</h1>
+<div class="card"><p id="read"></p></div>
+<p class="note">Read it at your normal pace. The recording goes to ten outside services, through OpenRouter, and two models on your server.</p>
+<div class="row"><button class="main" id="go">Record</button><small id="state" role="status"></small></div>
+<p id="error" role="alert"></p>
+<audio id="play" controls hidden></audio>
+<p class="note" id="hint" hidden>The count covers technical words only. Read each one to see if it kept what you meant.</p>
+<div id="results"></div>
+</main><script>
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!=null)n.textContent=text;return n};
+let info,rec=null,busy=false;
+fetch("/api/dictate").then(r=>{if(!r.ok)throw 0;return r.json()}).then(j=>{info=j;$("read").textContent=j.text}).catch(()=>{$("error").textContent="Open your private link first, then come back here."});
+const WORKLET=`registerProcessor("mic",class extends AudioWorkletProcessor{process(i){if(i[0][0])this.port.postMessage(i[0][0].slice());return true}})`;
+async function start(){
+  const mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true,channelCount:1}});
+  const ctx=new AudioContext();rec={mic,ctx,parts:[]};
+  await ctx.resume();
+  await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET],{type:"text/javascript"})));
+  const src=ctx.createMediaStreamSource(mic),node=new AudioWorkletNode(ctx,"mic"),quiet=ctx.createGain();quiet.gain.value=0;
+  const r=rec;node.port.onmessage=e=>r.parts.push(e.data);
+  src.connect(node).connect(quiet).connect(ctx.destination);
+  const t=Date.now(),tick=()=>{const s=Math.floor((Date.now()-t)/1000);$("state").textContent="Recording, "+s+"s";if(s>=118)$("go").click()};
+  tick();rec.timer=setInterval(tick,500);
+}
+function drop(){if(!rec)return;clearInterval(rec.timer);rec.mic.getTracks().forEach(t=>t.stop());rec.ctx.close();rec=null}
+async function pcm(r,rate){
+  const n=r.parts.reduce((a,p)=>a+p.length,0);if(!n)throw Error("The microphone gave no sound.");
+  const off=new OfflineAudioContext(1,Math.ceil(n*16000/rate),16000),b=off.createBuffer(1,n,rate);
+  let at=0;for(const p of r.parts){b.copyToChannel(p,0,at);at+=p.length}
+  const s=off.createBufferSource();s.buffer=b;s.connect(off.destination);s.start();
+  const f=(await off.startRendering()).getChannelData(0),o=new Int16Array(f.length);
+  for(let i=0;i<f.length;i++)o[i]=Math.max(-1,Math.min(1,f[i]))*32767;
+  if(!o.some(v=>Math.abs(v)>300))throw Error("The microphone was silent. Check that it is not muted, then try again.");
+  return o;
+}
+$("go").onclick=async()=>{
+  if(!info||busy)return;busy=true;$("go").disabled=true;$("error").textContent="";
+  try{
+    if(!rec){await start();$("go").textContent="Stop";$("go").className="end"}
+    else{const r=rec,rate=r.ctx.sampleRate;drop();$("go").textContent="Record again";$("go").className="main";$("state").textContent="Sending";
+      const up=await fetch("/api/dictate",{method:"POST",body:await pcm(r,rate)});if(!up.ok)throw Error("Could not send the recording.");
+      await run(await up.json())}
+  }catch(e){drop();$("go").textContent="Record";$("go").className="main";$("state").textContent="";$("error").textContent=e.name==="NotAllowedError"?"Allow the microphone and try again.":e.message}
+  busy=false;$("go").disabled=false;
+};
+async function run(j){
+  $("play").src="/api/dictate/"+j.id+"/sound";$("play").hidden=$("hint").hidden=false;$("results").textContent="";
+  const names=Object.keys(info.models),done=[];
+  const show=()=>{$("state").textContent=done.length<names.length?done.length+" of "+names.length+" done":"Done";
+    done.sort((a,b)=>(a.error?99:a.missed.length)-(b.error?99:b.missed.length)||a.seconds-b.seconds);
+    $("results").replaceChildren(...done.map(d=>{const c=el("div","card"),t=el("div","top");t.append(el("strong","",info.models[d.model]));
+      if(d.error){c.append(t,el("p","text",d.error));return c}
+      t.append(el("small","",(info.terms-d.missed.length)+" of "+info.terms+" technical words, "+d.seconds.toFixed(1)+"s"));
+      c.append(t,el("p","text",d.text||"(returned nothing)"));
+      if(d.missed.length)c.append(el("small","","Missed: "+d.missed.join(", ")));return c}))};
+  show();const queue=[...names];
+  await Promise.all(Array.from({length:4},async()=>{let m;while(m=queue.shift()){
+    let d;try{const r=await fetch("/api/dictate/"+j.id+"?model="+encodeURIComponent(m),{method:"POST"});if(!r.ok)throw 0;d=await r.json()}catch{d={model:m,error:"No answer"}}
+    done.push(d);show()}}));
+}
+</script></body></html>

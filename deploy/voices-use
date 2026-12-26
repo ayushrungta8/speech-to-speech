@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Chooses the voice for normal calls. "maya" is Maya alone. "old" brings back Liora and Chatterbox and stops Maya.
+# The discussion page has no local voice while the old ones run: it falls back to a paid one.
+set -euo pipefail
+FLAG=/etc/realtime-voice/old-voices-on
+OLD="realtime-voice-liora realtime-voice-chatterbox"
+CALLS="realtime-voice-gemini realtime-voice"
+[ "${1:-}" = maya ] || [ "${1:-}" = old ] || { echo "Use: voices-use maya|old"; exit 2; }
+if [ -n "$(ss -tnH state established '( sport = :18770 or sport = :18774 or sport = :18791 )')" ]; then
+  echo "A call is running. Try again when it has ended."; exit 1
+fi
+wait_for() { for _ in $(seq 120); do curl -s -o /dev/null --max-time 1 "$1" && return; sleep 1; done; echo "No answer from $1"; exit 1; }
+if [ "$1" = maya ]; then
+  rm -f $FLAG
+  systemctl stop $OLD
+  systemctl start realtime-voice-maya
+  wait_for http://127.0.0.1:18795/health
+  for s in $CALLS; do install -D -m 644 /usr/local/share/voice-maya.conf /etc/systemd/system/$s.service.d/99-zzzzz-maya.conf; done
+else
+  touch $FLAG
+  systemctl stop realtime-voice-maya
+  systemctl start $OLD
+  wait_for http://127.0.0.1:18778/health
+  for s in $CALLS; do rm -f /etc/systemd/system/$s.service.d/99-zzzzz-maya.conf; done
+fi
+systemctl daemon-reload
+systemctl restart $CALLS
+echo "Normal calls now use: $1"
