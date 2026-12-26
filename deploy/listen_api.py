@@ -6,6 +6,7 @@ cuts long recordings at a pause, and checks what comes back. The small English m
 
 import base64
 import io
+import json
 import logging
 import os
 import re
@@ -17,7 +18,9 @@ from pathlib import Path
 import httpx
 import numpy as np
 import onnxruntime
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+
+from line import Line
 
 log = logging.getLogger("listen")
 logging.basicConfig(level=logging.INFO)
@@ -45,6 +48,7 @@ options = onnxruntime.SessionOptions()
 options.intra_op_num_threads = 1
 detector = onnxruntime.InferenceSession(os.environ["SILERO"], options, providers=["CPUExecutionProvider"])
 client: httpx.AsyncClient
+line = Line()
 
 
 def read(sound):
@@ -144,15 +148,30 @@ def write(a):
     return out.getvalue()
 
 
+async def ask(body, wait):
+    """Gemma's answer. It is always streamed: otherwise she notices only once a second that a call has cut in."""
+    choice, text = {"index": 0, "finish_reason": None}, ""
+    async with client.stream("POST", GEMMA, headers={"Authorization": f"Bearer {KEY}"}, timeout=wait, json=body | {"stream": True}) as reply:
+        reply.raise_for_status()
+        async for row in reply.aiter_lines():
+            if not row.startswith("data: {"):
+                continue
+            for part in json.loads(row[6:])["choices"]:
+                text += part["delta"].get("content") or ""
+                choice["finish_reason"] = part.get("finish_reason") or choice["finish_reason"]
+    if not choice["finish_reason"]:
+        raise httpx.RemoteProtocolError("Gemma stopped halfway")
+    return choice | {"message": {"role": "assistant", "content": text}}
+
+
 async def gemma(a, prompt):
     if len(a) < 2 * RATE:
         a = np.concatenate([np.zeros(RATE // 2, "<i2"), a, np.zeros(RATE // 2, "<i2")])
-    reply = await client.post(GEMMA, headers={"Authorization": f"Bearer {KEY}"}, timeout=12, json={
+    choice = await ask({
         "temperature": 0, "max_tokens": 400, "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
-            {"type": "input_audio", "input_audio": {"data": base64.b64encode(write(a)).decode(), "format": "wav"}}]}]})
-    reply.raise_for_status()
-    text = " ".join(without_echo(reply.json()["choices"][0]["message"]["content"] or "", prompt).split())
+            {"type": "input_audio", "input_audio": {"data": base64.b64encode(write(a)).decode(), "format": "wav"}}]}]}, 12)
+    text = " ".join(without_echo(choice["message"]["content"], prompt).split())
     # Nobody says more than about five words a second, so a longer text was made up.
     if not text or len(text.split()) > 2 + 5 * len(a) / RATE:
         raise ValueError("not believable")
@@ -181,8 +200,9 @@ async def health():
 
 
 @app.post("/v1/audio/transcriptions")
-async def transcriptions(file: UploadFile = File(), prompt: str = Form(default="")):
-    """`prompt` may hold extra words to expect, separated by commas."""
+async def transcriptions(file: UploadFile = File(), prompt: str = Form(default=""), priority: str = Form(default="")):
+    """`prompt` may hold extra words to expect, separated by commas. `priority` is "call" for a live call."""
+    turn = line.for_call if priority == "call" else line.for_others
     asked = instructions(prompt)
     try:
         parts = pieces(read(await file.read()))
@@ -191,7 +211,7 @@ async def transcriptions(file: UploadFile = File(), prompt: str = Form(default="
     said = []
     for part in parts:
         try:
-            said.append(await gemma(part, asked))
+            said.append(await turn(lambda part=part: gemma(part, asked)))
         except (httpx.HTTPError, KeyError, ValueError) as error:
             log.warning("Gemma failed on %.1fs, using the backup: %r", len(part) / RATE, error)
             try:
@@ -199,3 +219,13 @@ async def transcriptions(file: UploadFile = File(), prompt: str = Form(default="
             except (httpx.HTTPError, KeyError) as error:
                 raise HTTPException(502, "Transcription failed") from error
     return {"text": join(said)}
+
+
+@app.post("/v1/chat/completions")
+async def chat(request: Request):
+    """Gemma for text, such as tidying up dictation. It waits its turn behind live calls."""
+    body = await request.json()
+    try:
+        return {"object": "chat.completion", "choices": [await line.for_others(lambda: ask(body, 30))]}
+    except (httpx.HTTPError, KeyError, ValueError) as error:
+        raise HTTPException(502, "Gemma did not answer") from error

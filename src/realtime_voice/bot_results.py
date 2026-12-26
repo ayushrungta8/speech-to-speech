@@ -92,6 +92,23 @@ def running(messages):
     return list(opened.values())
 
 
+STILL_WORKING = (
+    UPDATE_PREFIXES[0] + " Still working on: {requests}. There is no result yet. In one short sentence, tell the user that "
+    "it is still running. Do not guess the result, how far it is or how long it will take, and do not ask anything."
+)
+
+
+def settle(text, jobs):
+    """Forget the job that an update reports on. `jobs` holds the request of each open job."""
+    if not is_update(text) or ". Result: " not in text:
+        return
+    title = text.split(". Result: ", 1)[0]
+    named = [job for job, request in jobs.items() if title.endswith(": " + short_request(request))]
+    # The words sent can differ from the model's. With one request open, there is no doubt which it was.
+    for job in named[:1] or (list(jobs) if len(jobs) == 1 else []):
+        del jobs[job]
+
+
 def with_running(messages):
     """Add the running requests to the user's newest words, where a model weighs them against the new ask."""
     requests = running(messages)

@@ -24,7 +24,10 @@ The discussion page has no bots. It researches the topic before the call and giv
 | Maya 2, voice Tanushree | Handles both languages in one voice and starts speaking in about 0.04 s. Kokoro's Hindi sounded foreign to him. |
 | Gemma only, Cohere off | Cohere is more accurate on strangers' Indian English (14.1% of words wrong against 19.6%) but has no Hindi. Gemma got every word right on the owner's own English recording. |
 | One dictation endpoint, also Gemma | The separate Hinglish dictation model (`hinglish-apex`) is off. Apps that still ask for it by name get Gemma. |
-| Dictation is polished by Gemma, calls are not | Dictated text should read as if typed. Calls use `/verbatim/v1` on the dictation service, so their words stay as spoken and no time is added. |
+| Dictation is polished by Gemma, calls are not | Dictated text should read as if typed. Calls use `/calls/v1` on the dictation service and recordings use `/verbatim/v1`, so their words stay as spoken and no time is added. |
+| Live calls go first on Gemma | She does one thing at a time. A call stops dictation work, which then starts again (`deploy/line.py`); after giving way twice it finishes. A call in the middle of heavy work waits 0.05 s. Her answers must stay streamed, or she notices the stop only after a second. |
+| DeepSeek hosts are pinned by speed | Calls: inference-net/us/fast, fireworks/ultrafast, cohere/fp8. About 0.5 s to the first sentence and 2 cents for ten minutes. The discussion page uses cohere/fp8, makora/fp8, together, because an hour of context makes the fastest host costly. |
+| The bot speaks up during long jobs | After about 20, 45 and 90 s with no result and a quiet line, it says in one sentence that it is still working (`check_in` in `gemini_live.py`). |
 | Gemma's instructions go before the audio | After it, she made more mistakes and repeated the word list. |
 | Hinglish replies by default | It is what the owner is most comfortable in. Asking for English switches the call. |
 | DeepSeek V4.1 Flash for thinking | GPT-6.2 Sol cost about 45 cents for an 11 minute call. Use cheap models only. |

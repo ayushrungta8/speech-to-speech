@@ -34,6 +34,9 @@ RETRY_SECONDS = 0.5
 POLL_SECONDS = 0.05
 # A held request is given up after this much quiet if a bot has something to say.
 UNANSWERED_SECONDS = 30
+# While a bot works and nobody talks, say so after this long, and then after each further wait.
+CHECK_IN_SECONDS = (20, 45, 90)
+CHECK_IN_QUIET_SECONDS = 8
 # An update cut off sooner than this is said again.
 HEARD_MS = 1000
 logger = logging.getLogger(__name__)
@@ -92,6 +95,9 @@ class GeminiSession:
         self.unsaid, self.saying = {}, set()
         # Tool calls the engine has forgotten but the client may still answer.
         self.orphans = set()
+        # What each open bot job was asked, when to mention it next, and when somebody last spoke.
+        self.requests, self.jobs = {}, {}
+        self.check_ins, self.check_in_at, self.last_words = 0, 0.0, monotonic()
         self.unreadable_call = False
         self.response_had_words = False
         self.client_turns = deque()
@@ -269,6 +275,8 @@ class GeminiSession:
     def queue_client_turn(self, turns, complete):
         if len(self.client_turns) + len(self.updates) >= 64:
             raise ValueError("Too many queued Gemini Live turns")
+        for _, text in turns:
+            bot_results.settle(text, self.jobs)
         if complete and turns and all(role == "user" and bot_results.is_update(text) for role, text in turns):
             self.updates.extend((text, 0) for _, text in turns)
         else:
@@ -297,6 +305,32 @@ class GeminiSession:
         self.quiet_since = None
         return True
 
+    def job_started(self, call_id):
+        self.jobs[call_id] = self.requests.get(call_id, "")
+        self.check_ins, self.check_in_at = 0, monotonic() + CHECK_IN_SECONDS[0]
+        self.client_turn_ready.set()
+
+    def may_check_in(self):
+        """A bot has been working for a while, and the call has gone silent."""
+        if not self.jobs or self.check_ins >= len(CHECK_IN_SECONDS):
+            return False
+        playing = self.floor is not None and (self.floor.player.playing or self.floor.player.paused)
+        if playing or not self.may_reply():
+            self.last_words = monotonic()
+            return False
+        if self.confirmation is not None and self.confirmation.held is not None:
+            return False
+        now = monotonic()
+        return now >= self.check_in_at and now - self.last_words >= CHECK_IN_QUIET_SECONDS and self.may_update()
+
+    async def check_in(self):
+        self.check_ins += 1
+        if self.check_ins < len(CHECK_IN_SECONDS):
+            self.check_in_at = monotonic() + CHECK_IN_SECONDS[self.check_ins]
+        requests = "; ".join(json.dumps(request, ensure_ascii=False) for request in self.jobs.values())
+        # Only the user's words may start work, so this gets no tools.
+        await self.ask("check_in", None, [("user", bot_results.STILL_WORKING.format(requests=requests))], tools=False)
+
     async def ask(self, kind, entry, texts, tools=True):
         self.asks += 1
         self.asking = (f"ask{self.asks}", kind, entry)
@@ -306,7 +340,9 @@ class GeminiSession:
         """Put back what the engine turned down. It was not added to the conversation."""
         if self.asking is not None:
             _, kind, entry = self.asking
-            (self.updates if kind == "update" else self.client_turns).appendleft(entry)
+            # A check-in that came at a bad moment is not worth repeating.
+            if kind != "check_in":
+                (self.updates if kind == "update" else self.client_turns).appendleft(entry)
             self.asking = None
         self.ask_after = monotonic() + RETRY_SECONDS
         self.client_turn_ready.set()
@@ -314,7 +350,10 @@ class GeminiSession:
     async def send_client_turns(self):
         while True:
             if not (self.client_turns or self.updates):
-                await self.client_turn_ready.wait()
+                waiting = self.jobs and self.check_ins < len(CHECK_IN_SECONDS)
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(RETRY_SECONDS if waiting else None):
+                        await self.client_turn_ready.wait()
             self.client_turn_ready.clear()
             if self.client_turns and self.may_reply():
                 turns, complete, noted = self.client_turns.popleft()
@@ -335,6 +374,8 @@ class GeminiSession:
                 entry = self.updates.popleft()
                 # Only the user's words may start work, so an update gets no tools.
                 await self.ask("update", entry, [("user", entry[0])], tools=False)
+            elif not self.updates and self.may_check_in():
+                await self.check_in()
             if self.client_turns or self.updates:
                 with suppress(TimeoutError):
                     async with asyncio.timeout(POLL_SECONDS):
@@ -399,6 +440,8 @@ class GeminiSession:
                 receipt = bot_results.explain(response["response"])
                 self.unsaid[response["id"]] = receipt
                 await self.session.submit_tool_result(response["id"], json.dumps(receipt))
+                if bot_results.is_receipt(receipt):
+                    self.job_started(response["id"])
                 if self.confirmation is not None and not bot_results.is_receipt(receipt):
                     self.confirmation.about_update = True
             self.pending_tools.difference_update(ids)
@@ -476,8 +519,8 @@ class GeminiSession:
                 ask = (event.get("response", {}).get("metadata") or {}).get("ask")
                 self.update = None
                 if self.asking is not None and ask == self.asking[0]:
-                    if self.asking[1] == "update":
-                        self.update = (ask, self.asking[2])
+                    if self.asking[1] in {"update", "check_in"}:
+                        self.update = (ask, self.asking[2]) if self.asking[1] == "update" else None
                         self.delegated_request = True
                         if self.confirmation is not None:
                             self.confirmation.about_update, self.confirmation.answering_bot = True, None
@@ -506,6 +549,7 @@ class GeminiSession:
                 # rewrite provisional words, so only send the finalized text.
                 final = event.get("transcript", "")
                 if final.strip():
+                    self.last_words = monotonic()
                     self.delegated_request = self.unreadable_call = False
                     # Words that ask for a change stay here until confirmed, because
                     # the client also gives the bot the call transcript.
@@ -549,6 +593,7 @@ class GeminiSession:
                         if words and self.input_transcription:
                             await websocket.send_json({"serverContent": {"inputTranscription": {"text": words}}})
                     self.delegated_request = True
+                self.requests[call_id] = str(arguments.get("request") or "")
                 self.pending_tools.add(call_id)
                 self.response_tools.add(call_id)
                 await websocket.send_json({"toolCall": {"functionCalls": [{
@@ -556,6 +601,7 @@ class GeminiSession:
                 }]}})
             elif kind == "response_finished":
                 self.active_response = False
+                self.last_words = monotonic()
                 if self.floor is not None and self.floor.filler is not None:
                     self.floor.filler.note("You", self.said)
                 if self.interrupted:

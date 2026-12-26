@@ -5,7 +5,7 @@
 set -euo pipefail
 D=/home/t3-admin/voice; S="$(cd "$(dirname "$0")" && pwd)"
 install -d -o t3-admin -g t3-admin $D $D/fillers
-install -o t3-admin -g t3-admin -m 644 "$S"/{speech_api.py,spoken.py,setup.sh,record_fillers.py,listen_api.py} $D/
+install -o t3-admin -g t3-admin -m 644 "$S"/{speech_api.py,spoken.py,setup.sh,record_fillers.py,listen_api.py,line.py} $D/
 [ -d $D/maya ] || runuser -u t3-admin -- bash $D/setup.sh
 install -m 755 "$S/voices-use" /usr/local/bin/voices-use
 install -m 644 "$S/voice-maya.conf" /usr/local/share/voice-maya.conf

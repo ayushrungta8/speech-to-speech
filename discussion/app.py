@@ -36,8 +36,8 @@ GATEWAY = os.environ["GATEWAY_URL"]
 OPENROUTER = "https://openrouter.ai/api/v1/chat/completions"
 
 MODEL = "deepseek/deepseek-v4.1-flash-1214"
-FAST_HOSTS = ["makora/fp8", "wafer/mxfp4", "particle-ai/us"]
-TALK = {"model": MODEL, "reasoning": {"enabled": False}, "provider": {"order": FAST_HOSTS, "only": FAST_HOSTS}}
+FAST_HOSTS = ["cohere/fp8", "makora/fp8", "together"]
+TALK = {"model": MODEL, "reasoning": {"enabled": False}, "provider": {"order": FAST_HOSTS, "only": FAST_HOSTS, "data_collection": "deny"}}
 SEARCH_TIMEOUT = 12
 VOICES = {"tanushree", "nivedita", "vrinda"}
 MAYA_URL = "http://127.0.0.1:18795"
@@ -330,7 +330,7 @@ dictate.setup(app, check, DATA, OPENROUTER_KEY, DICTATION_KEY)
 
 
 async def transcribe(sound):
-    reply = await client.post(LISTEN, timeout=12, data={"prompt": call["terms"]}, files={"file": ("a.wav", sound, "audio/wav")})
+    reply = await client.post(LISTEN, timeout=12, data={"prompt": call["terms"], "priority": "call"}, files={"file": ("a.wav", sound, "audio/wav")})
     reply.raise_for_status()
     return reply.json()["text"]
 
