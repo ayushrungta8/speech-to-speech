@@ -5,12 +5,12 @@ import os
 import re
 
 from .bot_results import is_update, with_running
-from .confirm import is_yes
+from .confirm import HINGLISH, _letters, agrees, is_yes
 from .sounds import OPEN, TAG, tidy
 
 CODE = re.compile(r"[\[{]|<[\w/|｜]|```|\b\w+_\w+\(|\bdelegate\(|\btool_?(?:call|code)\b", re.I)
-NOT_DONE = "Sorry, that did not go through. Could you ask me again?"
-PASSING_ON = "Okay, I'm on it."
+NOT_DONE = "Sorry, वो नहीं हो पाया. एक बार फिर से बता दो?" if HINGLISH else "Sorry, that did not go through. Could you ask me again?"
+PASSING_ON = "ठीक है, मैं देखती हूँ." if HINGLISH else "Okay, I'm on it."
 
 
 def clean(text):
@@ -98,11 +98,37 @@ def answers_yes(messages):
     return last.get("role") == "user" and isinstance(last.get("content"), str) and is_yes(last["content"])
 
 
+def agreed_call(messages):
+    """The delegate call the user has just agreed to. Sending it does not wait for, or depend on, the model."""
+    if not messages or messages[-1].get("role") != "user" or not isinstance(messages[-1].get("content"), str):
+        return None
+    said, index = "", len(messages) - 2
+    while index >= 0 and messages[index].get("role") == "assistant" and not messages[index].get("tool_calls"):
+        said = str(messages[index].get("content") or "") + said
+        index -= 1
+    if index < 0 or messages[index].get("role") != "tool":
+        return None
+    try:
+        result = json.loads(messages[index]["content"])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(result, dict) or result.get("status") != "needs_confirmation":
+        return None
+    question = result.get("read_back") or ""
+    if _letters(question) not in _letters(said) or not agrees(messages[-1]["content"], question):
+        return None
+    for message in reversed(messages[:index]):
+        for call in message.get("tool_calls") or ():
+            if call.get("id") == messages[index].get("tool_call_id") and call["function"]["name"] == "delegate":
+                return call["function"]["arguments"]
+    return None
+
+
 class FixedReply:
     """A streamed chat completion that says exactly one text."""
 
-    def __init__(self, text):
-        self.text = text
+    def __init__(self, text, arguments=None):
+        self.text, self.arguments = text, arguments
 
     def __await__(self):
         async def ready():
@@ -125,10 +151,33 @@ class FixedReply:
     def chunks(self):
         from openai.types.chat import ChatCompletionChunk
 
+        if self.arguments is not None:
+            return [ChatCompletionChunk.model_validate({
+                "id": "agreed", "object": "chat.completion.chunk", "created": 0, "model": "agreed",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+            }) for delta, reason in (({"role": "assistant", "tool_calls": [{"index": 0, "id": "agreed", "type": "function", "function": {
+                "name": "delegate", "arguments": self.arguments}}]}, None), ({}, "tool_calls"))]
+
         return [ChatCompletionChunk.model_validate({
             "id": "read-back", "object": "chat.completion.chunk", "created": 0, "model": "read-back",
             "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
         }) for delta, reason in (({"role": "assistant", "content": self.text}, None), ({}, "stop"))]
+
+
+# The user's words arrive in English letters, and the model starts to copy that unless it is reminded each time.
+SCRIPT = ("[Note, not said by the user] If the user has asked you to talk in English, reply fully in English until they ask to go "
+          "back. Otherwise speak Hinglish, with every Hindi word in Devanagari, like यह घर के network में चलता है. "
+          "Never write Hindi in English letters. Delegate requests stay in English.")
+
+
+def with_script(messages):
+    if not HINGLISH:
+        return messages
+    for index in range(len(messages) - 1, -1, -1):
+        content = messages[index].get("content")
+        if messages[index].get("role") == "user" and isinstance(content, str):
+            return [*messages[:index], {**messages[index], "content": f"{content}\n\n{SCRIPT}"}, *messages[index + 1:]]
+    return messages
 
 
 def install():
@@ -144,9 +193,12 @@ def install():
 
     def _request(self, api_input, optional_kwargs, *, client=None):
         self.answers_yes = answers_yes(api_input)
+        if self.stream and (arguments := agreed_call(api_input)) is not None:
+            self.answers_yes = True
+            return FixedReply("", arguments)
         if self.stream and (text := pending_read_back(api_input)):
             return FixedReply(text)
-        return request(self, with_running(api_input), optional_kwargs, client=client)
+        return request(self, with_script(with_running(api_input)), optional_kwargs, client=client)
 
     def _iter_stream_events(self, api_response):
         return without_tool_code(stream(self, api_response), lambda: getattr(self, "answers_yes", False))
@@ -154,3 +206,14 @@ def install():
     Handler._build_extra_body = classmethod(_build_extra_body)
     Handler._request = _request
     Handler._iter_stream_events = _iter_stream_events
+
+
+def keep_hindi():
+    """Stop the engine from dropping Hindi vowel signs, and end Hindi sentences where it looks for an end."""
+    from speech_to_speech.LLM import utils
+
+    utils.SPEECHABLE_PATTERN = re.compile(utils.SPEECHABLE_PATTERN.pattern.replace("[^", "[^\\u0900-\\u097f\\u200c\\u200d", 1))
+    utils.SMART_PUNCT_TRANSLATION[ord("।")] = "."
+
+
+keep_hindi()
