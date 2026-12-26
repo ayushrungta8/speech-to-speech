@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 OPENROUTER = "https://openrouter.ai/api/v1/audio/transcriptions"
 LOCAL = "http://127.0.0.1:19803/v1/audio/transcriptions"
 MODELS = {
-    "dictation-en": "What calls use now (yours, free)", "hinglish-apex": "Apex (yours, free)",
+    "dictation-en": "What calls use now (yours, free)",
     "x-ai/grok-stt-2.0": "Grok STT 2.0", "openai/whisper-large-v3": "Whisper large-v3",
     "elevenlabs/scribe-v3": "ElevenLabs Scribe v3", "google/gemini-3.5-transcribe": "Gemini 3.5 Transcribe",
     "openai/gpt-transcribe": "GPT Transcribe", "microsoft/mai-transcribe-2.5": "Microsoft MAI 2.5",
