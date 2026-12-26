@@ -23,6 +23,7 @@ The discussion page has no bots. It researches the topic before the call and giv
 | One listener and one voice | The owner asked for it. It also frees graphics memory, so nothing has to be paused or loaded during a call. |
 | Maya 2, voice Tanushree | Handles both languages in one voice and starts speaking in about 0.04 s. Kokoro's Hindi sounded foreign to him. |
 | Gemma only, Cohere off | Cohere is more accurate on strangers' Indian English (14.1% of words wrong against 19.6%) but has no Hindi. Gemma got every word right on the owner's own English recording. |
+| One dictation endpoint, also Gemma | The separate Hinglish dictation model (`hinglish-apex`) is off. Apps that still ask for it by name get Gemma. |
 | Gemma's instructions go before the audio | After it, she made more mistakes and repeated the word list. |
 | Hinglish replies by default | It is what the owner is most comfortable in. Asking for English switches the call. |
 | DeepSeek V4.1 Flash for thinking | GPT-6.2 Sol cost about 45 cents for an 11 minute call. Use cheap models only. |
