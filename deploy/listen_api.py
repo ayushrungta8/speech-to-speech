@@ -10,9 +10,8 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import wave
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -21,6 +20,7 @@ import onnxruntime
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 
 from line import Line
+from listener_vocab import select_terms
 
 log = logging.getLogger("listen")
 logging.basicConfig(level=logging.INFO)
@@ -107,17 +107,10 @@ def words(text):
     return re.findall(r"\w+", text.lower())
 
 
-def instructions(more):
-    """The rules and the words to expect: the usual ones, his saved dictionary, and any for this topic."""
-    terms = [t.strip() for t in TERMS.split(",")]
-    try:
-        with closing(sqlite3.connect(DICTIONARY, uri=True, timeout=1)) as db:
-            terms += [row[0] for row in db.execute("SELECT DISTINCT term FROM vocabulary WHERE term NOT IN "
-                                                   "(SELECT term FROM vocabulary_tombstones) LIMIT 80")]
-    except sqlite3.Error as error:
-        log.warning("No saved dictionary: %r", error)
-    terms += [t.strip() for t in more[:1500].split(",")]
-    return PROMPT + ", ".join(dict.fromkeys(filter(None, terms))) + "."
+def instructions(more, recent=""):
+    """The rules and the words to expect: this topic, the usual terms and a bounded local shortlist."""
+    terms = select_terms(more[:1500], TERMS, DICTIONARY, recent=recent)
+    return PROMPT + ", ".join(terms) + "."
 
 
 def without_echo(text, prompt):
@@ -200,10 +193,11 @@ async def health():
 
 
 @app.post("/v1/audio/transcriptions")
-async def transcriptions(file: UploadFile = File(), prompt: str = Form(default=""), priority: str = Form(default="")):
-    """`prompt` may hold extra words to expect, separated by commas. `priority` is "call" for a live call."""
+async def transcriptions(file: UploadFile = File(), prompt: str = Form(default=""), priority: str = Form(default=""),
+                         recent: str = Form(default="")):
+    """`prompt` holds this topic's words. `recent` holds nearby correction words. `priority` is "call" for a live call."""
     turn = line.for_call if priority == "call" else line.for_others
-    asked = instructions(prompt)
+    asked = instructions(prompt, recent=recent)
     try:
         parts = pieces(read(await file.read()))
     except (wave.Error, EOFError, ValueError) as error:

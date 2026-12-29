@@ -6,6 +6,8 @@ import json
 
 from anyio import BrokenResourceError, EndOfStream, create_memory_object_stream
 
+from . import jobs
+
 
 PCM_RATE = 24000
 CALL_EVENTS = {
@@ -95,7 +97,7 @@ class CallSession:
     async def configure(self, instructions, tools, *, modality, transcribe, voice=None):
         await self._send("session.update", session={
             "type": "realtime", "instructions": instructions,
-            "output_modalities": [modality], "tool_choice": "auto", "tools": tools,
+            "output_modalities": [modality], "tool_choice": "auto", "tools": jobs.decorate_tools(tools),
             "audio": {"input": {"format": {"type": "audio/pcm", "rate": PCM_RATE},
                                 "transcription": {"model": "whisper-1"} if transcribe else None,
                                 "turn_detection": {"type": "server_vad", "create_response": True,

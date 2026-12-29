@@ -66,7 +66,7 @@ If Gemma fails, a small English-only model (Nemotron) takes over. If Maya fails,
 
 Hinglish wording is used when `REALTIME_REPLY=hinglish` is set. Without it, replies are in English.
 
-To install, copy the repository to the voice server. Run `sudo bash deploy/install.sh` for the shared parts or `sudo bash discussion/install.sh` for the page, then restart the service you changed. The page installer restarts the page itself. The page keeps its own copy of the call engine in `discussion-test/gateway`, which later installs leave alone.
+To install, copy the repository to the voice server. Run `sudo bash deploy/install.sh` for the shared parts or `sudo bash discussion/install.sh` for the page, then restart the service you changed. The page installer restarts the page itself. Both installers preserve an existing gateway unless you set `GATEWAY_UPGRADE=1`. Follow the [staged rollout and rollback guide](voice-rollout.md) for an upgrade.
 
 Restarting cuts off a live call, so check first. This must print 0 (use 18791 for the page):
 

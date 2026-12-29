@@ -5,7 +5,7 @@
 set -euo pipefail
 D=/home/t3-admin/voice; S="$(cd "$(dirname "$0")" && pwd)"
 install -d -o t3-admin -g t3-admin $D $D/fillers
-install -o t3-admin -g t3-admin -m 644 "$S"/{speech_api.py,spoken.py,setup.sh,record_fillers.py,listen_api.py,line.py} $D/
+install -o t3-admin -g t3-admin -m 644 "$S"/{speech_api.py,spoken.py,setup.sh,record_fillers.py,listen_api.py,line.py,listener_vocab.py} $D/
 [ -d $D/maya ] || runuser -u t3-admin -- bash $D/setup.sh
 install -m 755 "$S/voices-use" /usr/local/bin/voices-use
 install -m 644 "$S/voice-maya.conf" /usr/local/share/voice-maya.conf
@@ -57,10 +57,10 @@ U
 install -d /etc/systemd/system/realtime-voice-cohere-asr.service.d
 printf '# Off while Gemma listens. Go back with: sudo listen-use cohere\n[Unit]\nConditionPathExists=/etc/realtime-voice/cohere-on\n' > /etc/systemd/system/realtime-voice-cohere-asr.service.d/90-replaced-by-gemma.conf
 # The call engine itself, from this repository. The running one keeps the code it has loaded until it is restarted.
+# Existing code and its local config change only with GATEWAY_UPGRADE=1; GATEWAY_ROLLBACK=1 restores .rollback.
 H=/home/t3-admin/realtime-hinglish-20261226
-rm -rf $H.new && install -d -o t3-admin -g t3-admin $H.new
-cp -r "$S/../src/realtime_voice" $H.new/ && chown -R t3-admin:t3-admin $H.new
-rm -rf $H && mv $H.new $H
+GATEWAY_OWNER=t3-admin:t3-admin GATEWAY_UPGRADE="${GATEWAY_UPGRADE:-0}" GATEWAY_ROLLBACK="${GATEWAY_ROLLBACK:-0}" \
+  bash "$S/../scripts/upgrade-gateway.sh" "$S/../src/realtime_voice" "$H"
 install -m 644 "$S/calls-hinglish.conf" /etc/systemd/system/realtime-voice-gemini.service.d/99-zzzzzz-hinglish.conf
 systemctl daemon-reload
 systemctl enable realtime-voice-maya realtime-voice-listen

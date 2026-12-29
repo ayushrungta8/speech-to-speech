@@ -112,6 +112,10 @@ conversation keeps only the part that was played. "Yes" and "okay" still answer
 a reply that ends in a question. The server sends speech about 0.2 seconds
 ahead of playback, so clients need no changes. The setting is off by default.
 
+Discuss requests playback version 1 in the call setup. The browser reports rendered samples on pause, stop and finish. When the gateway tags audio, Discuss saves only fully acknowledged replies for resume. A partly heard reply is omitted because there are no word timestamps. Older gateways use the previous caption history.
+
+See the [rollout guide](docs/voice-rollout.md) for upgrading both gateway copies and interpreting timing reports.
+
 ### Confirm actions before they are sent
 
 Set `REALTIME_CONFIRM_ACTIONS=1` to hold Gemini Live `delegate` calls that would
@@ -127,7 +131,7 @@ by default.
 ### Results from a bot
 
 A client can add `status` to a `delegate` tool response: `done`, `failed`,
-`unknown`, `working` or `queued`. After `working` or `queued`, it sends the
+`unknown`, `working`, `queued` or worker-confirmed `cancelled`. After `working` or `queued`, it sends the
 outcome later as a completed client turn whose text starts with
 `[Mochi update]` (`[OpenMausBot]` also works). An unknown outcome is never
 spoken as a failure, because retrying could do the action twice. Raw timeout
@@ -137,7 +141,8 @@ An update waits until the user has finished and been answered, nothing is
 playing, and no action is waiting for a "yes". If that question gets no answer,
 the action is dropped after 30 seconds of quiet and the update is spoken. An
 update that fails or is cut off in its first second is spoken once more. It
-cannot start work by itself.
+cannot start work by itself. See [docs/job-protocol.md](docs/job-protocol.md)
+for stable job IDs, revisions and structured updates.
 
 ## Swap an endpoint
 

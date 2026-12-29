@@ -18,10 +18,11 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import bot_results, confirm, sounds
+from . import bot_results, confirm, jobs, sounds
 from .filler import Filler
 from .floor import FILLER, Floor, PacedPlayer
 from .realtime_adapter import PCM_RATE, CallSession, PipelineBusy
+from .timing import TimingStats
 
 GEMINI_PATH = "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 CONSTRAINED_PATH = GEMINI_PATH + "Constrained"
@@ -40,6 +41,17 @@ CHECK_IN_QUIET_SECONDS = 8
 # An update cut off sooner than this is said again.
 HEARD_MS = 1000
 logger = logging.getLogger(__name__)
+
+
+def playback_requested(setup):
+    """Whether the client opted into tagged playback and interruption acknowledgments."""
+    value = setup.get("playback")
+    if value is None:
+        return False
+    if (not isinstance(value, dict) or isinstance(value.get("version"), bool)
+            or value.get("version") != 1):
+        raise ValueError("Unsupported playback contract")
+    return True
 
 
 def text_parts(content):
@@ -95,8 +107,9 @@ class GeminiSession:
         self.unsaid, self.saying = {}, set()
         # Tool calls the engine has forgotten but the client may still answer.
         self.orphans = set()
-        # What each open bot job was asked, when to mention it next, and when somebody last spoke.
-        self.requests, self.jobs = {}, {}
+        # Bot jobs by stable ID, a confirmation's pending job reference, and check-in timing.
+        self.tracker = jobs.JobTracker()
+        self.held_job = None
         self.check_ins, self.check_in_at, self.last_words = 0, 0.0, monotonic()
         self.unreadable_call = False
         self.response_had_words = False
@@ -120,11 +133,29 @@ class GeminiSession:
         self.said = ""
         # Speech kept back until it is clear whether the request must be confirmed first.
         self.screened = None
+        # Client playback contract, per-response id and content-free timing counters.
+        self.playback_enabled = playback_requested(setup)
+        self.reply_seq = 0
+        self.reply_id = None
+        self.timing = TimingStats()
+        self.turn_marks = {}
+        self.response_marks = {}
+
+    def reply_meta(self, complete=False):
+        if self.floor is not None and self.playback_enabled and self.reply_id:
+            return {"reply": self.reply_id, **({"complete": True} if complete else {})}
+        return None
 
     def attach_floor(self, websocket):
         """Pace speech to this client so that an interruption can be undone."""
         async def send_audio(pcm):
             await websocket.send_json({"serverContent": self.audio_content(pcm)})
+
+        async def send_audio_meta(pcm, meta):
+            content = self.audio_content(pcm)
+            if self.playback_enabled:
+                content["playback"] = meta
+            await websocket.send_json({"serverContent": content})
 
         async def send_message(content):
             await websocket.send_json({"serverContent": content})
@@ -140,7 +171,8 @@ class GeminiSession:
                 # Speech is generated faster than it plays, so this is the usual way an update is cut off.
                 self.cancelling = asyncio.create_task(self.repeat_update())
 
-        self.floor = Floor(PacedPlayer(send_audio, send_message), generating, cancel)
+        self.floor = Floor(PacedPlayer(send_audio, send_message, send_audio_meta), generating, cancel)
+        self.floor.playback_contract = self.playback_enabled
         Floor.registry[self.session.id] = self.floor
         if os.environ.get("REALTIME_FILLERS") == "1" and self.modality == "AUDIO":
             floor = self.floor
@@ -275,12 +307,24 @@ class GeminiSession:
     def queue_client_turn(self, turns, complete):
         if len(self.client_turns) + len(self.updates) >= 64:
             raise ValueError("Too many queued Gemini Live turns")
-        for _, text in turns:
-            bot_results.settle(text, self.jobs)
         if complete and turns and all(role == "user" and bot_results.is_update(text) for role, text in turns):
-            self.updates.extend((text, 0) for _, text in turns)
+            for _, text in turns:
+                tracked = self.tracker.update(text)
+                if tracked is not None:
+                    self.updates.append((tracked, 0))
         else:
-            self.client_turns.append((turns, complete, False))
+            filtered = []
+            for role, text in turns:
+                if role == "user" and bot_results.is_update(text):
+                    tracked = self.tracker.update(text)
+                    if tracked is None:
+                        continue
+                    text = tracked
+                filtered.append((role, text))
+            if turns and not filtered:
+                pass
+            else:
+                self.client_turns.append((filtered, complete, False))
         self.client_turn_ready.set()
 
     def may_reply(self):
@@ -306,13 +350,13 @@ class GeminiSession:
         return True
 
     def job_started(self, call_id):
-        self.jobs[call_id] = self.requests.get(call_id, "")
-        self.check_ins, self.check_in_at = 0, monotonic() + CHECK_IN_SECONDS[0]
-        self.client_turn_ready.set()
+        if self.tracker.is_active_call(call_id):
+            self.check_ins, self.check_in_at = 0, monotonic() + CHECK_IN_SECONDS[0]
+            self.client_turn_ready.set()
 
     def may_check_in(self):
         """A bot has been working for a while, and the call has gone silent."""
-        if not self.jobs or self.check_ins >= len(CHECK_IN_SECONDS):
+        if not self.tracker.has_active() or self.check_ins >= len(CHECK_IN_SECONDS):
             return False
         playing = self.floor is not None and (self.floor.player.playing or self.floor.player.paused)
         if playing or not self.may_reply():
@@ -327,7 +371,8 @@ class GeminiSession:
         self.check_ins += 1
         if self.check_ins < len(CHECK_IN_SECONDS):
             self.check_in_at = monotonic() + CHECK_IN_SECONDS[self.check_ins]
-        requests = "; ".join(json.dumps(request, ensure_ascii=False) for request in self.jobs.values())
+        requests = "; ".join(
+            json.dumps(request, ensure_ascii=False) for request in self.tracker.active_requests())
         # Only the user's words may start work, so this gets no tools.
         await self.ask("check_in", None, [("user", bot_results.STILL_WORKING.format(requests=requests))], tools=False)
 
@@ -350,7 +395,7 @@ class GeminiSession:
     async def send_client_turns(self):
         while True:
             if not (self.client_turns or self.updates):
-                waiting = self.jobs and self.check_ins < len(CHECK_IN_SECONDS)
+                waiting = self.tracker.has_active() and self.check_ins < len(CHECK_IN_SECONDS)
                 with suppress(TimeoutError):
                     async with asyncio.timeout(RETRY_SECONDS if waiting else None):
                         await self.client_turn_ready.wait()
@@ -393,6 +438,32 @@ class GeminiSession:
     def barely_heard(self):
         return self.floor is not None and max((self.floor.heard or {}).values(), default=0) < HEARD_MS
 
+    def receive_playback(self, value):
+        """Accept client capability, playback acknowledgments and content-free timings."""
+        if not isinstance(value, dict):
+            raise ValueError("Invalid playback message")
+        if "version" in value:
+            if isinstance(value["version"], bool) or value["version"] != 1:
+                raise ValueError("Unsupported playback contract")
+            self.playback_enabled = True
+            if self.floor is not None:
+                self.floor.playback_contract = True
+            return
+        if "timing" in value:
+            if not self.timing.observe_client(value["timing"]):
+                raise ValueError("Invalid playback timing")
+            return
+        reply, sample, state = value.get("reply"), value.get("sample"), value.get("state")
+        if not isinstance(reply, str) or not reply:
+            raise ValueError("Invalid playback reply")
+        if isinstance(sample, bool) or not isinstance(sample, int) or sample < 0:
+            raise ValueError("Invalid playback sample")
+        if state not in {"paused", "stopped", "finished"}:
+            raise ValueError("Invalid playback state")
+        if self.floor is not None and self.floor.player.ack(reply, sample, state):
+            if state == "paused":
+                self.floor.client_paused()
+
     async def receive(self, message, websocket):
         kind, value = next(iter(message.items()))
         if kind == "clientContent":
@@ -418,6 +489,8 @@ class GeminiSession:
                     await self.session.append_audio(bytes(PCM_RATE * 2))
             else:
                 raise ValueError("Unsupported realtime input")
+        elif kind == "playback":
+            self.receive_playback(value)
         elif kind == "toolResponse":
             results = value["functionResponses"]
             if not results:
@@ -429,7 +502,10 @@ class GeminiSession:
             if len(set(ids)) != len(ids) or not set(ids) <= self.pending_tools | self.orphans:
                 raise ValueError("Unknown or duplicate tool response")
             for response in [r for r in responses if r["id"] in self.orphans]:
-                self.late_result(bot_results.explain(response["response"]))
+                receipt = self.tracker.record_receipt(
+                    response["id"], bot_results.explain(response["response"]))
+                if not (isinstance(receipt, dict) and receipt.get("status") == "superseded"):
+                    self.late_result(receipt)
                 self.orphans.discard(response["id"])
                 self.settled_tools.add(response["id"])
                 responses.remove(response)
@@ -437,12 +513,15 @@ class GeminiSession:
                 return
             ids = [response["id"] for response in responses]
             for response in responses:
-                receipt = bot_results.explain(response["response"])
-                self.unsaid[response["id"]] = receipt
+                receipt = self.tracker.record_receipt(
+                    response["id"], bot_results.explain(response["response"]))
+                superseded = isinstance(receipt, dict) and receipt.get("status") == "superseded"
+                if not superseded:
+                    self.unsaid[response["id"]] = receipt
                 await self.session.submit_tool_result(response["id"], json.dumps(receipt))
                 if bot_results.is_receipt(receipt):
                     self.job_started(response["id"])
-                if self.confirmation is not None and not bot_results.is_receipt(receipt):
+                if self.confirmation is not None and not superseded and not bot_results.is_receipt(receipt):
                     self.confirmation.about_update = True
             self.pending_tools.difference_update(ids)
             self.settled_tools.update(ids)
@@ -451,10 +530,13 @@ class GeminiSession:
                 if self.active_response or self.asking is not None:
                     self.resume_after_tools = True
                 elif self.working_receipt and self.response_had_audio:
+                    content = {"turnComplete": True}
+                    if meta := self.reply_meta(complete=True):
+                        content["playback"] = meta
                     if self.floor is not None:
-                        self.floor.player.message({"turnComplete": True})
+                        self.floor.player.message(content)
                     else:
-                        await websocket.send_json({"serverContent": {"turnComplete": True}})
+                        await websocket.send_json({"serverContent": content})
                 else:
                     self.queue_client_turn([], True)
         else:
@@ -462,9 +544,27 @@ class GeminiSession:
 
     def late_result(self, receipt):
         """Tell the user about a result whose own reply was lost."""
+        if isinstance(receipt, dict) and receipt.get("status") == "superseded":
+            return
         if not bot_results.is_receipt(receipt):
             self.updates.append((f"{bot_results.UPDATE_PREFIXES[0]} An earlier request came back: {json.dumps(receipt)}", 0))
             self.client_turn_ready.set()
+
+    def mark_sentence(self):
+        if self.response_marks.get("sentence") is None:
+            now = monotonic()
+            self.response_marks["sentence"] = now
+            ready = self.turn_marks.get("transcript_ready")
+            if ready is not None:
+                self.timing.record("transcript_to_sentence", now - ready)
+
+    def mark_pcm(self):
+        if self.response_marks.get("pcm") is None:
+            now = monotonic()
+            self.response_marks["pcm"] = now
+            sentence = self.response_marks.get("sentence")
+            if sentence is not None:
+                self.timing.record("sentence_to_pcm", now - sentence)
 
     async def speak(self, event, websocket):
         """Pass on a piece of the reply's audio or caption."""
@@ -472,22 +572,30 @@ class GeminiSession:
         if event["type"] == "output_transcript_delta":
             words = sounds.hidden(event["delta"])
             self.said += words
+            if words:
+                self.mark_sentence()
             if self.floor is not None:
                 self.floor.reply_text += words
             if not self.output_transcription or not words:
                 return
             content = {"outputTranscription": {"text": words}}
             if self.floor is not None:
+                if meta := self.reply_meta():
+                    content["playback"] = meta
                 # Keep captions in step with paced speech.
                 self.floor.player.message(content)
                 return
         else:
             self.response_had_audio = True
+            self.mark_pcm()
             pcm = event["pcm"]
             if self.floor is not None:
                 if self.floor.filler is not None:
                     self.floor.filler.cancel()
-                self.floor.player.audio(pcm, event.get("item_id"))
+                self.floor.player.audio(
+                    pcm, event.get("item_id") or self.reply_id,
+                    reply_id=self.reply_id if self.playback_enabled else None,
+                )
                 return
             # The remote player can still be draining PCM after response.done.
             self.audio_playback_until = (
@@ -515,8 +623,16 @@ class GeminiSession:
                 # With a floor, the overlap was already paused before this event.
                 if self.floor is None:
                     await self.interrupt(websocket)
+            elif kind == "speech_stopped":
+                self.turn_marks["pause_decision"] = monotonic()
             elif kind == "response_started":
                 ask = (event.get("response", {}).get("metadata") or {}).get("ask")
+                response_id = event.get("response_id")
+                if not isinstance(response_id, str) or not response_id:
+                    self.reply_seq += 1
+                    response_id = f"reply-{self.reply_seq}"
+                self.reply_id = response_id
+                self.response_marks = {}
                 self.update = None
                 if self.asking is not None and ask == self.asking[0]:
                     if self.asking[1] in {"update", "check_in"}:
@@ -543,6 +659,8 @@ class GeminiSession:
                     self.screened.append(event)
             elif kind == "text_delta" and not self.interrupted:
                 self.response_had_words = True
+                if event["delta"].strip():
+                    self.mark_sentence()
                 content["modelTurn"] = {"role": "model", "parts": [{"text": event["delta"]}]}
             elif kind == "transcript_completed":
                 # Clients append input transcription text. A final transcript may
@@ -550,6 +668,12 @@ class GeminiSession:
                 final = event.get("transcript", "")
                 if final.strip():
                     self.last_words = monotonic()
+                    if not bot_results.is_update(final):
+                        ready = self.last_words
+                        self.turn_marks["transcript_ready"] = ready
+                        pause = self.turn_marks.get("pause_decision")
+                        if pause is not None:
+                            self.timing.record("pause_to_transcript", ready - pause)
                     self.delegated_request = self.unreadable_call = False
                     # Words that ask for a change stay here until confirmed, because
                     # the client also gives the bot the call transcript.
@@ -570,6 +694,7 @@ class GeminiSession:
                     self.resume_after_tools, self.working_receipt = not self.unreadable_call, False
                     self.unreadable_call = True
                     continue
+                requested_job = None
                 if event["name"] == "delegate":
                     if self.delegated_request:
                         # Close the model's tool item locally without starting another
@@ -578,27 +703,47 @@ class GeminiSession:
                             call_id, json.dumps({"status": "already_forwarded"})
                         )
                         continue
+                    arguments, requested_job = jobs.take_job_reference(arguments)
                     if self.confirmation is not None:
                         checked = self.confirmation.check(arguments)
                         if checked is None:
                             logger.info("Delegation: holding a request until the user confirms it")
-                            await self.session.submit_tool_result(call_id, self.confirmation.result())
+                            held = json.loads(self.confirmation.result())
+                            if requested_job:
+                                held["job_id"] = requested_job
+                                self.held_job = (str(arguments.get("request") or ""), requested_job)
+                            else:
+                                self.held_job = None
+                            await self.session.submit_tool_result(call_id, json.dumps(held))
                             self.resume_after_tools, self.working_receipt = True, False
                             # "I'll send that now" would be untrue, so only the question is spoken.
                             self.screened = None if self.screened is None else []
                             self.delegated_request = True
                             continue
                         arguments, words = checked
+                        if (requested_job is None and self.held_job is not None
+                                and self.held_job[0] == str(arguments.get("request") or "")):
+                            requested_job = self.held_job[1]
+                        self.held_job = None
                         await self.release_screened(websocket)
                         if words and self.input_transcription:
                             await websocket.send_json({"serverContent": {"inputTranscription": {"text": words}}})
+                    else:
+                        self.held_job = None
                     self.delegated_request = True
-                self.requests[call_id] = str(arguments.get("request") or "")
+                request_text = str(arguments.get("request") or "")
+                call = {"id": call_id, "name": event["name"], "args": arguments}
+                if event["name"] == "delegate":
+                    dispatched = self.tracker.dispatch(call_id, request_text, requested_job)
+                    if dispatched.duplicate:
+                        await self.session.submit_tool_result(call_id, json.dumps(dispatched.payload))
+                        self.resume_after_tools, self.working_receipt = True, False
+                        continue
+                    call["job_id"] = dispatched.job_id
+                    call["revision"] = dispatched.revision
                 self.pending_tools.add(call_id)
                 self.response_tools.add(call_id)
-                await websocket.send_json({"toolCall": {"functionCalls": [{
-                    "id": call_id, "name": event["name"], "args": arguments,
-                }]}})
+                await websocket.send_json({"toolCall": {"functionCalls": [call]}})
             elif kind == "response_finished":
                 self.active_response = False
                 self.last_words = monotonic()
@@ -657,6 +802,9 @@ class GeminiSession:
                 self.interrupted = True
             if content:
                 if self.floor is not None and "inputTranscription" not in content:
+                    if content.get("turnComplete") and not content.get("interrupted") and "playback" not in content:
+                        if meta := self.reply_meta(complete=True):
+                            content["playback"] = meta
                     if content.get("interrupted"):
                         self.floor.player.flush()
                     # Keep captions and turn completion in step with paced speech.
@@ -768,6 +916,8 @@ def add_gemini_route(app):
                 session = await CallSession.open(app.router)
                 bridge = GeminiSession(session, setup)
                 await bridge.configure(setup)
+            # A resumed session may outlive the connection that negotiated the contract.
+            bridge.playback_enabled = playback_requested(setup)
             await websocket.send_json({"setupComplete": {}})
             if constrained and resumption is not None:
                 handle = token_urlsafe(32)
@@ -820,6 +970,8 @@ def add_gemini_route(app):
                     await asyncio.gather(*tasks, return_exceptions=True)
                 if bridge is not None:
                     bridge.detach()
+                    if bridge.timing.has_data():
+                        logger.info("Voice timing: %s", bridge.timing.snapshot())
                 if floor is not None:
                     floor.close()
                 if constrained:

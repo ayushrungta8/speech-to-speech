@@ -16,6 +16,8 @@ SUSTAINED_SPEECH_SECONDS = 0.9
 UNDECIDED_SECONDS = 2.5
 CANCEL_SECONDS = 1.0
 TRANSCRIPT_SECONDS = 15.0
+# A local pause without speech following it must not hold the reply forever.
+PLAYBACK_PAUSE_GRACE = 1.5
 # Marks audio that is not part of any reply.
 FILLER = "filler"
 
@@ -38,42 +40,61 @@ def is_acknowledgment(text):
 class PacedPlayer:
     """Send speech just ahead of playback, so holding it back silences the client."""
 
-    def __init__(self, send_audio, send_message):
+    def __init__(self, send_audio, send_message, send_audio_meta=None):
         self.send_audio, self.send_message = send_audio, send_message
+        self.send_audio_meta = send_audio_meta
         self.queue = deque()
         self.ready = asyncio.Event()
         self.paused = False
         self.sending = False
         self.client_end = self.reply_end = 0.0
+        # Samples sent for each item, the next sample offset to queue, and the last rendered sample.
         self.sent = {}
+        self.total = {}
+        self.engine_items = {}
+        self.acks = {}
         self.fade_in = self.fade_out = False
 
-    def audio(self, pcm, item_id=None):
+    def audio(self, pcm, item_id=None, *, reply_id=None):
+        # The browser acknowledges response samples. Engine truncation uses
+        # conversation item IDs, which can differ even for one spoken reply.
+        if reply_id and item_id:
+            items = self.engine_items.setdefault(reply_id, {})
+            items[item_id] = items.get(item_id, 0) + len(pcm) // 2
+            item_id = reply_id
+        offset = self.total.get(item_id, 0)
         for start in range(0, len(pcm), SLICE_BYTES):
-            self.queue.append((pcm[start:start + SLICE_BYTES], item_id))
+            piece = pcm[start:start + SLICE_BYTES]
+            self.queue.append((piece, item_id, offset))
+            offset += len(piece) // 2
+        self.total[item_id] = offset
         if item_id not in (None, FILLER):
             self.sent.setdefault(item_id, 0)
         self.ready.set()
 
     def message(self, content):
-        self.queue.append((content, None))
+        self.queue.append((content, None, None))
+        self.ready.set()
+
+    def message_front(self, content):
+        self.queue.appendleft((content, None, None))
         self.ready.set()
 
     @property
     def playing(self):
-        return self.sending or any(isinstance(item, bytes) for item, _ in self.queue) or monotonic() < self.client_end
+        return self.sending or any(isinstance(item, bytes) for item, _, _ in self.queue) or monotonic() < self.client_end
 
     @property
     def replying(self):
         """Like playing, but a filler does not count."""
         return (self.sending or monotonic() < self.reply_end
-                or any(isinstance(item, bytes) and item_id != FILLER for item, item_id in self.queue))
+                or any(isinstance(item, bytes) and item_id != FILLER for item, item_id, _ in self.queue))
 
     def drop_filler(self):
         self.queue = deque(entry for entry in self.queue if entry[1] != FILLER)
 
     def unplayed_seconds(self):
-        queued = sum(len(item) for item, _ in self.queue if isinstance(item, bytes)) / 2 / RATE
+        queued = sum(len(item) for item, _, _ in self.queue if isinstance(item, bytes)) / 2 / RATE
         return queued + max(0.0, self.client_end - monotonic())
 
     def pause(self):
@@ -87,19 +108,47 @@ class PacedPlayer:
             self.fade_in = True
             self.ready.set()
 
+    def ack(self, item_id, sample, state):
+        """Record the last sample a client says it rendered for an item."""
+        if not isinstance(item_id, str) or not item_id or item_id == FILLER:
+            return False
+        if not isinstance(sample, int) or isinstance(sample, bool) or sample < 0:
+            return False
+        if state not in {"paused", "stopped", "finished"}:
+            return False
+        sent = self.sent.get(item_id)
+        if sent is None:
+            return False
+        clipped = min(sample, sent)
+        self.acks[item_id] = max(self.acks.get(item_id, 0), clipped)
+        return True
+
     def flush(self):
         """Drop unheard speech and return how much of each cut-off item was played, in ms."""
         unplayed = max(0.0, self.client_end - monotonic())
-        cut_off = {item_id for item, item_id in self.queue if isinstance(item, bytes)}
+        cut_off = {item_id for item, item_id, _ in self.queue if isinstance(item, bytes)}
         heard = {}
-        for item_id, samples in reversed(self.sent.items()):
+        for item_id, samples in reversed(list(self.sent.items())):
             seconds = samples / RATE
-            if unplayed > 0 or item_id in cut_off:
+            acked = self.acks.get(item_id)
+            if acked is not None:
+                if acked < samples or item_id in cut_off:
+                    heard[item_id] = round(max(0.0, min(acked, samples) / RATE) * 1000)
+            elif unplayed > 0 or item_id in cut_off:
                 heard[item_id] = round(max(0.0, seconds - unplayed) * 1000)
+            if item_id in heard and item_id in self.engine_items:
+                remaining = heard.pop(item_id)
+                for engine_id, count in self.engine_items[item_id].items():
+                    duration = round(count * 1000 / RATE)
+                    if remaining < duration:
+                        heard[engine_id] = remaining
+                    remaining = max(0, remaining - duration)
             unplayed = max(0.0, unplayed - seconds)
-        self.queue = deque(({"turnComplete": True}, None) for item, _ in self.queue
+        self.engine_items.clear()
+        self.queue = deque((item, None, None) for item, _, _ in self.queue
                            if isinstance(item, dict) and item.get("turnComplete"))
-        self.sent, self.client_end, self.reply_end = {}, 0.0, 0.0
+        self.sent, self.total, self.acks = {}, {}, {}
+        self.client_end = self.reply_end = 0.0
         self.paused = self.fade_in = self.fade_out = False
         self.ready.set()
         return heard
@@ -107,7 +156,7 @@ class PacedPlayer:
     def interrupt(self):
         heard = self.flush()
         # Clients drop buffered audio on this message, so it goes before anything newer.
-        self.queue.appendleft(({"interrupted": True}, None))
+        self.queue.appendleft(({"interrupted": True}, None, None))
         return heard
 
     @staticmethod
@@ -125,7 +174,7 @@ class PacedPlayer:
             if isinstance(self.queue[0][0], bytes) and ahead > 0:
                 await asyncio.sleep(min(ahead, 0.02))
                 continue
-            item, item_id = self.queue[0]
+            item, item_id, offset = self.queue[0]
             replay = self.fade_out
             if isinstance(item, dict) or not replay:
                 self.queue.popleft()
@@ -142,10 +191,15 @@ class PacedPlayer:
             if item_id != FILLER:
                 self.reply_end = self.client_end
             if item_id not in (None, FILLER) and not replay:
-                self.sent[item_id] = self.sent.get(item_id, 0) + len(item) // 2
+                self.sent[item_id] = max(self.sent.get(item_id, 0), offset + len(item) // 2)
             self.sending = True
             try:
-                await self.send_audio(item)
+                if self.send_audio_meta is not None:
+                    await self.send_audio_meta(item, {
+                        "reply": item_id, "start": offset, "samples": len(item) // 2,
+                    })
+                else:
+                    await self.send_audio(item)
             finally:
                 self.sending = False
 
@@ -167,6 +221,7 @@ class Floor:
         self.service = self.conn_id = None
         self.filler = None
         self.open_turn, self.open_until = None, float("inf")
+        self.playback_contract = False
 
     def user_has_floor(self):
         """True from the first word until the engine has queued the answer or has nothing to answer."""
@@ -198,6 +253,22 @@ class Floor:
         self._stop_timer()
         self.timer = asyncio.get_running_loop().call_later(seconds, action)
 
+    def _control(self, action):
+        if self.playback_contract:
+            self.player.message_front({"playback": {"action": action}})
+
+    def client_paused(self):
+        """A client paused its own playback because it heard speech."""
+        if not self.busy() or self.player.paused:
+            return
+        self.player.pause()
+        self._after(PLAYBACK_PAUSE_GRACE, self._client_pause_expired)
+
+    def _client_pause_expired(self):
+        if self.speaking or self.turns:
+            return
+        self.resume("a local pause without speech")
+
     def speech_started(self, turn_id):
         self.speaking = True
         if self.filler is not None:
@@ -207,6 +278,7 @@ class Floor:
         if self.busy():
             self.turns.add(turn_id)
             self.player.pause()
+            self._control("pause")
             self._after(SUSTAINED_SPEECH_SECONDS, self._sustained)
 
     def speech_stopped(self, turn_id):
@@ -222,16 +294,19 @@ class Floor:
         # A late transcript can still take the floor after playback resumes.
         logger.info("Overlap: no transcript in time, resuming")
         self.player.resume()
+        self._control("resume")
 
     def resume(self, reason):
         logger.info("Overlap: resuming after %s", reason)
         self._stop_timer()
         self.player.resume()
+        self._control("resume")
 
     def yield_floor(self, reason):
         self._stop_timer()
         if not self.busy():
             self.player.resume()
+            self._control("resume")
             return
         logger.info("Overlap: yielding to %s", reason)
         self.heard = (self.heard or {}) | self.player.interrupt()

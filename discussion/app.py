@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, StreamingResponse
 
 import dictate
+import memory
 
 log = logging.getLogger("discussion")
 logging.basicConfig(level=logging.INFO)
@@ -46,7 +47,7 @@ SPEECH_WAIT = 4
 client: httpx.AsyncClient
 preparing: dict[str, str] = {}  # topic id -> what it is doing now
 tasks: set[asyncio.Task] = set()
-call = {"busy": False, "listen": "english", "terms": ""}
+call = {"busy": False, "listen": "english", "terms": "", "recent": ""}
 LISTEN = "http://127.0.0.1:18796/v1/audio/transcriptions"
 
 SEARCH_TOOL = {"functionDeclarations": [{
@@ -69,6 +70,7 @@ How to talk:
 - Follow the user's thread. Build on what they said earlier in the call. Bring in a surprising fact, example or counterargument from your notes when it moves the discussion on, not to show that you have it.
 - Sometimes end with a pointed question, but not every time. A statement can be enough.
 - One idea at a time. Leave the rest for later and never recite the notes or list points.
+- Start every reply with one short, useful opening sentence that gives the point straight away, so it can be spoken while the rest is still being written.
 - Say plainly when evidence is weak, disputed or missing. Never invent a fact, figure, quote or source. Mention a source by name only when it matters.
 - If the user pauses to think or says something unfinished, give a brief response and leave them room.
 
@@ -197,7 +199,7 @@ async def prepare(topic):
         preparing[topic_id] = "Planning what to look up"
         plan, _ = await chat(PLAN.format(topic=name, today=today()), {**TALK, "max_tokens": 3000})
         questions = [str(q) for q in json.loads(plan[plan.index("["):plan.rindex("]") + 1])][:8]
-        done, notes, sources = 0, [], {}
+        done, notes, sources, research = 0, [], {}, []
         preparing[topic_id] = f"Researching: 0 of {len(questions)}"
 
         async def find(question):
@@ -215,15 +217,17 @@ async def prepare(topic):
 
         for question, found in await asyncio.gather(*map(find, questions)):
             if found:
+                links = [link for link in found[1] if isinstance(link, dict) and link.get("url")]
                 notes.append(f"## {question}\n{found[0]}")
-                sources.update({link["url"]: link for link in found[1]})
+                research.append({"question": question, "text": found[0], "sources": links})
+                sources.update({link["url"]: link for link in links})
         if len(notes) < max(1, len(questions) / 2):
             raise ValueError("Most of the searches failed")
         preparing[topic_id] = "Writing the notes"
         brief, _ = await chat(BRIEF.format(topic=name, today=today(), notes="\n\n".join(notes)),
                               {"model": MODEL, "reasoning": {"effort": "medium"}, "max_tokens": 16000}, 300)
-        topic.update(state="ready", brief=brief, sources=list(sources.values()), seconds=round(time.monotonic() - started),
-                     searches=len(notes))
+        topic.update(state="ready", brief=brief, sources=list(sources.values()), research=research,
+                     seconds=round(time.monotonic() - started), searches=len(notes))
     except Exception as error:
         log.exception("Preparing failed")
         topic.update(state="failed", error=str(error)[:200] or type(error).__name__)
@@ -330,7 +334,11 @@ dictate.setup(app, check, DATA, OPENROUTER_KEY, DICTATION_KEY)
 
 
 async def transcribe(sound):
-    reply = await client.post(LISTEN, timeout=12, data={"prompt": call["terms"], "priority": "call"}, files={"file": ("a.wav", sound, "audio/wav")})
+    reply = await client.post(
+        LISTEN, timeout=12,
+        data={"prompt": call["terms"], "priority": "call", "recent": call["recent"]},
+        files={"file": ("a.wav", sound, "audio/wav")},
+    )
     reply.raise_for_status()
     return reply.json()["text"]
 
@@ -485,20 +493,128 @@ async def load_terms(topic):
         log.warning("No word list for this call: %r", error)
 
 
+def begin_call(topic, resume, listen):
+    """Reset per-call state and seed listener hints from this topic's existing user turns."""
+    if not resume:
+        topic["transcript"] = []
+    call.update(
+        busy=True,
+        listen="hinglish" if listen == "hinglish" else "english",
+        terms="",
+        recent=memory.recent_user_words(topic),
+    )
+
+
 def setup_message(topic, voice, resume, listen):
-    text = INSTRUCTIONS.format(topic=topic["topic"], today=today(), brief=topic["brief"])
+    text = INSTRUCTIONS.format(topic=topic["topic"], today=today(), brief=topic.get("brief", ""))
     text += HINGLISH if listen == "hinglish" else ENGLISH
-    if resume and topic["transcript"]:
-        said = "\n".join(f"{'User' if line['role'] == 'user' else 'You'}: {line['text']}" for line in topic["transcript"])
+    if resume and topic.get("transcript"):
+        context = memory.resume_context(topic)
         text += ("\n\nYou are partway through this discussion. Carry on from here and do not start over or greet the user "
-                 f"again. What was said so far:\n{said[-60000:]}")
+                 "again. Honor later corrections over earlier claims, and keep early objections in view when they matter.")
+        if context:
+            text += "\n\n" + context
     return {"setup": {
         "model": "models/realtime-voice",
         "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
             "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}},
         "systemInstruction": {"parts": [{"text": text}]},
         "tools": [SEARCH_TOOL], "inputAudioTranscription": {}, "outputAudioTranscription": {},
+        "playback": {"version": 1},
     }}
+
+
+class PlaybackHistory:
+    """Save a bot reply only after the client confirms it played all its audio."""
+
+    def __init__(self):
+        self.contract = False
+        self.replies = {}
+        self.acks = {}
+        self.finished = set()
+        self.saved = set()
+
+    def from_client(self, text):
+        try:
+            message = json.loads(text)
+        except (TypeError, ValueError):
+            return None
+        playback = message.get("playback") if isinstance(message, dict) else None
+        if not isinstance(playback, dict):
+            return None
+        if "version" in playback:
+            if not isinstance(playback["version"], bool) and playback["version"] == 1:
+                self.contract = True
+            return None
+        reply, sample, state = playback.get("reply"), playback.get("sample"), playback.get("state")
+        if (not isinstance(reply, str) or not reply or isinstance(sample, bool)
+                or not isinstance(sample, int) or sample < 0
+                or state not in {"paused", "stopped", "finished"}):
+            return None
+        self.acks[reply] = max(self.acks.get(reply, 0), sample)
+        if state == "finished":
+            self.finished.add(reply)
+        return self._confirmed(reply)
+
+    def from_gateway(self, message):
+        if not self.contract:
+            return None
+        content = message.get("serverContent") or {}
+        if content.get("interrupted"):
+            # A flush can drop queued words, so a cut reply is never trusted as complete.
+            for reply, item in self.replies.items():
+                if reply not in self.saved and not item["complete"]:
+                    item["cut"] = True
+            return None
+        playback = content.get("playback")
+        reply = playback.get("reply") if isinstance(playback, dict) else None
+        if not isinstance(reply, str) or not reply or reply in self.saved:
+            return None
+        item = self.replies.get(reply)
+        if item is None:
+            item = self.replies[reply] = {
+                "text": "", "samples": 0, "ack": self.acks.get(reply, 0),
+                "complete": False, "cut": False, "finished": reply in self.finished,
+            }
+        if isinstance(words := (content.get("outputTranscription") or {}).get("text"), str):
+            item["text"] += words
+        start, samples = playback.get("start"), playback.get("samples")
+        if (isinstance(start, int) and not isinstance(start, bool) and start >= 0
+                and isinstance(samples, int) and not isinstance(samples, bool) and samples > 0):
+            item["samples"] = max(item["samples"], start + samples)
+        if content.get("turnComplete") and playback.get("complete"):
+            item["complete"] = True
+        return self._confirmed(reply)
+
+    def _confirmed(self, reply):
+        item = self.replies.get(reply)
+        if item is None or reply in self.saved:
+            return None
+        item["ack"] = max(item["ack"], self.acks.get(reply, 0))
+        item["finished"] = item["finished"] or reply in self.finished
+        if (not item["text"].strip() or not item["samples"] or item["ack"] < item["samples"]
+                or not (item["finished"] or item["complete"] and not item["cut"])):
+            return None
+        self.saved.add(reply)
+        self.replies.pop(reply, None)
+        return item["text"].strip()
+
+    def confirmed(self):
+        return [text for reply in list(self.replies) if (text := self._confirmed(reply))]
+
+
+async def browser_to_gateway(browser, gateway, observe=None):
+    """Relay every browser frame unchanged, including custom playback reports."""
+    while True:
+        message = await browser.receive()
+        if message["type"] == "websocket.disconnect":
+            return
+        if message.get("text") is not None:
+            if observe is not None:
+                observe(message["text"])
+            await gateway.send(message["text"])
+        elif message.get("bytes") is not None:
+            await gateway.send(message["bytes"])
 
 
 @app.websocket("/call/{topic_id}")
@@ -516,23 +632,31 @@ async def live(browser: WebSocket, topic_id: str, voice: str = "tanushree", resu
     if call["busy"]:
         await browser.close(1013, "Another call is already running.")
         return
-    call.update(busy=True, listen="hinglish" if listen == "hinglish" else "english", terms="")
-    if not resume:
-        topic["transcript"] = []
+    begin_call(topic, resume, listen)
     running = set()
     # The opening line takes longer than this, so the call need not wait.
     running.add(asyncio.create_task(load_terms(topic)))
     spoken = {"user": "", "bot": ""}
+    playback = PlaybackHistory()
     try:
         async with websockets.connect(GATEWAY, additional_headers={"Authorization": f"Bearer {LOCAL_KEY}"},
                                       max_size=None, open_timeout=10) as gateway:
             await gateway.send(json.dumps(setup_message(topic, voice, resume, call["listen"])))
 
+            def remember_bot(text):
+                if text:
+                    topic["transcript"].append({"role": "bot", "text": text, "at": time.time()})
+                    save(topic)
+
             def settle(role):
+                if role == "bot" and playback.contract:
+                    return
                 text = spoken[role].strip()
                 spoken[role] = ""
                 if text:
                     topic["transcript"].append({"role": role, "text": text, "at": time.time()})
+                    if role == "user":
+                        call["recent"] = memory.recent_user_words(topic)
                     save(topic)
 
             async def look_up(item):
@@ -553,12 +677,10 @@ async def live(browser: WebSocket, topic_id: str, voice: str = "tanushree", resu
                     {"id": item["id"], "name": item["name"], "response": result}]}}))
 
             async def from_browser():
-                while True:
-                    message = await browser.receive()
-                    if message["type"] == "websocket.disconnect":
-                        return
-                    if message.get("text"):
-                        await gateway.send(message["text"])
+                def observe(text):
+                    if confirmed := playback.from_client(text):
+                        remember_bot(confirmed)
+                await browser_to_gateway(browser, gateway, observe)
 
             async def from_gateway():
                 async for raw in gateway:
@@ -575,10 +697,18 @@ async def live(browser: WebSocket, topic_id: str, voice: str = "tanushree", resu
                         settle("bot")
                         spoken["user"] = words
                         settle("user")
-                    said = (content.get("outputTranscription") or {}).get("text", "")
-                    if spoken["bot"].endswith((".", "!", "?")) and said[:1].isalnum():
-                        said = " " + said
-                    spoken["bot"] += said
+                    # Discuss requests playback in setup. A tagged reply confirms
+                    # that the gateway supports it, even without a browser hello.
+                    meta = content.get("playback")
+                    if isinstance(meta, dict) and meta.get("reply"):
+                        playback.contract = True
+                    if not playback.contract:
+                        said = (content.get("outputTranscription") or {}).get("text", "")
+                        if spoken["bot"].endswith((".", "!", "?")) and said[:1].isalnum():
+                            said = " " + said
+                        spoken["bot"] += said
+                    if confirmed := playback.from_gateway(message):
+                        remember_bot(confirmed)
                     if content.get("turnComplete") or content.get("interrupted"):
                         settle("bot")
                     await browser.send_text(raw if isinstance(raw, str) else raw.decode())
@@ -588,6 +718,8 @@ async def live(browser: WebSocket, topic_id: str, voice: str = "tanushree", resu
             for task in waiting | running:
                 task.cancel()
             await asyncio.gather(*waiting, *running, return_exceptions=True)
+            for text in playback.confirmed():
+                remember_bot(text)
             settle("bot")
             for task in done:
                 if error := task.exception():
@@ -595,7 +727,7 @@ async def live(browser: WebSocket, topic_id: str, voice: str = "tanushree", resu
     except (OSError, TimeoutError, websockets.WebSocketException) as error:
         log.warning("Voice gateway unavailable: %r", error)
     finally:
-        call["busy"] = False
+        call.update(busy=False, recent="")
         try:
             await browser.close(1011, "The voice service dropped the call.")
         except (RuntimeError, WebSocketDisconnect):

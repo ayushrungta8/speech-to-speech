@@ -126,9 +126,203 @@ function b64(buf){let s="";for(const b of new Uint8Array(buf))s+=String.fromChar
 const atEnd=()=>innerHeight+scrollY>document.body.scrollHeight-160,toEnd=()=>scrollTo(0,document.body.scrollHeight);
 function line(cls,text){const stay=atEnd(),n=el("div",cls,text);$("log").append(n);if(stay)toEnd();return n}
 
+// Content-free timing: one client clock, including waits over 15 seconds and missing playback.
+const TIMING_LIMIT=30000;
+class LatencyTracker{
+  constructor(limit=TIMING_LIMIT){this.limit=limit;this.delays=[];this.failures=0;this.pending=null}
+  voice(t){
+    if(!this.pending)this.pending={last:t,pcm:null};
+    else this.pending.last=Math.max(this.pending.last,t);
+  }
+  pcm(t){if(this.pending&&this.pending.pcm==null)this.pending.pcm=t}
+  playback(t){
+    const p=this.pending;if(!p)return null;
+    this.pending=null;
+    const pcm=p.pcm==null?t:p.pcm,ms=Math.max(0,t-p.last);
+    this.delays.push(ms/1000);
+    return {outcome:"ok",gap_ms:ms,pcm_wait_ms:Math.max(0,pcm-p.last),play_delay_ms:Math.max(0,t-pcm)};
+  }
+  timeout(t,outcome="timeout"){
+    const p=this.pending;if(!p)return null;
+    this.pending=null;this.failures++;
+    return {outcome,waited_ms:Math.max(0,t-p.last)};
+  }
+  missing(t){return this.timeout(t,"missing_playback")}
+  cancel(){this.pending=null}
+}
+
+function drawStats(me){
+  const s=Math.floor((Date.now()-me.started)/1000),d=[...me.tracker.delays].sort((a,b)=>a-b);
+  const mid=d.length?`, usual wait ${d[d.length>>1].toFixed(1)}s`:"";
+  const fail=me.tracker.failures?`, ${me.tracker.failures} missing`:"";
+  $("stats").textContent=`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}${mid}${fail}`;
+}
+function sendJSON(me,obj){if(me?.ws?.readyState===1)me.ws.send(JSON.stringify(obj))}
+function sendAck(me,reply,sample,state){sendJSON(me,{playback:{reply:String(reply),sample:Math.max(0,Math.round(sample)),state}})}
+function sendTiming(me,data){if(me.contract&&data)sendJSON(me,{playback:{timing:data}})}
+function armTimeout(me){
+  clearTimeout(me.turnTimer);
+  me.turnTimer=setTimeout(()=>{
+    const r=me.tracker.timeout(performance.now(),"timeout");
+    if(r){sendTiming(me,r);drawStats(me)}
+  },me.tracker.limit);
+}
+function decodePcm(data){
+  const raw=atob(data),n=raw.length>>1,out=new Int16Array(n);
+  for(let i=0;i<n;i++){let v=raw.charCodeAt(2*i)|raw.charCodeAt(2*i+1)<<8;if(v>32767)v-=65536;out[i]=v}
+  return out;
+}
+function pcmBuffer(me,pcm,from=0){
+  const n=pcm.length-from,buf=me.ctx.createBuffer(1,n,24000),out=buf.getChannelData(0);
+  for(let i=0;i<n;i++)out[i]=pcm[from+i]/32768;
+  return buf;
+}
+function cancelStart(me){
+  if(me.startCheck){clearTimeout(me.startCheck.timer);me.startCheck=null}
+}
+function waitForPlayback(me,at,active,onStart){
+  if(!me.tracker.pending||me.startCheck)return;
+  const check={at,active,onStart,timer:null};
+  me.startCheck=check;
+  const poll=()=>{
+    if(me.startCheck!==check)return;
+    const ctx=me.ctx;
+    if(!ctx||me.pausedLocal||!me.tracker.pending||!active()){me.startCheck=null;return}
+    if(ctx.currentTime>=at&&ctx.state!=="suspended"){
+      me.startCheck=null;
+      if(onStart)onStart();
+      const result=me.tracker.playback(performance.now());
+      if(result){clearTimeout(me.turnTimer);me.turnTimer=null;sendTiming(me,result);drawStats(me)}
+      return;
+    }
+    check.timer=setTimeout(poll,25);
+  };
+  check.timer=setTimeout(poll,Math.max(5,Math.ceil((at-me.ctx.currentTime)*1000)));
+}
+function forgetId(me,id){
+  me.cancelled.add(id);
+  while(me.cancelled.size>256)me.cancelled.delete(me.cancelled.values().next().value);
+}
+function stopSources(me){
+  cancelStart(me);
+  for(const s of me.sources){try{s.onended=null;s.stop()}catch{}}
+  me.sources.clear();
+}
+function renderedNow(me,r,now){
+  let max=r.rendered||0;
+  for(const seg of r.segments){
+    const dur=seg.ends-seg.at;
+    if(now>=seg.ends)max=Math.max(max,seg.end);
+    else if(now>seg.at&&dur>0)max=Math.max(max,Math.floor(seg.start+(now-seg.at)/dur*(seg.end-seg.start)));
+  }
+  return max;
+}
+function maybeFinish(me,r){
+  if(!r)return;
+  if(r.id==="filler"){
+    if(!r.segments.length&&!r.chunks.some(c=>!c.scheduled))me.replies.delete(r.id);
+    return;
+  }
+  if(r.finishedAcked||me.pausedLocal||!r.complete)return;
+  if(r.segments.length||r.chunks.some(c=>!c.scheduled))return;
+  r.rendered=Math.max(r.rendered,r.total);r.finishedAcked=true;
+  sendAck(me,r.id,r.total,"finished");
+  forgetId(me,r.id);r.chunks=[];r.segments=[];
+  if(me.replies.get(r.id)===r)me.replies.delete(r.id);
+}
+function scheduleReply(me,r){
+  if(me.pausedLocal)return;
+  for(const c of r.chunks){
+    if(c.scheduled)continue;
+    const pcm=c.pcm,len=c.length??pcm.length,end=c.start+len;
+    if(end<=r.rendered||!pcm||!len){c.scheduled=true;c.pcm=null;continue}
+    const from=Math.max(0,r.rendered-c.start),buf=pcmBuffer(me,pcm,from);
+    if(!buf.length){c.scheduled=true;c.pcm=null;continue}
+    const at=Math.max(me.ctx.currentTime+.03,me.next);
+    const src=me.ctx.createBufferSource();src.buffer=buf;src.connect(me.ctx.destination);
+    const seg={r,start:c.start+from,end,at,ends:at+buf.duration,src};
+    c.scheduled=true;src.start(at);me.next=at+buf.duration;
+    r.segments.push(seg);me.sources.add(src);
+    if(!r.started){
+      r.started=true;
+      if(r.id!=="filler")waitForPlayback(me,at,
+        ()=>me.replies.get(r.id)===r&&!r.finishedAcked&&r.segments.includes(seg)&&!me.cancelled.has(r.id),
+        ()=>{r.audible=true});
+    }
+    src.onended=()=>{
+      me.sources.delete(src);c.pcm=null;r.segments=r.segments.filter(x=>x!==seg);
+      r.rendered=Math.max(r.rendered,seg.end);maybeFinish(me,r);setTimeout(()=>idle(me),250);
+    };
+  }
+  maybeFinish(me,r);
+}
+function onTaggedAudio(me,meta,pcm){
+  const id=String(meta.reply??"");
+  if(!id||!pcm.length||me.cancelled.has(id))return;
+  me.contract=true;me.lastTagged=id;
+  let r=me.replies.get(id);
+  if(!r){r={id,chunks:[],segments:[],total:0,rendered:0,started:false,audible:false,complete:false,finishedAcked:false};me.replies.set(id,r)}
+  if(id!=="filler")me.tracker.pcm(performance.now());
+  const start=Number.isFinite(Number(meta.start))?Math.max(0,Math.floor(Number(meta.start))):r.total;
+  const old=r.chunks.find(c=>c.start===start);
+  if(old){if(!old.scheduled){old.pcm=pcm;old.length=pcm.length}return}
+  r.chunks.push({start,pcm,length:pcm.length,scheduled:false});
+  r.chunks.sort((a,b)=>a.start-b.start);
+  r.total=Math.max(r.total,start+pcm.length);
+  scheduleReply(me,r);
+}
+function pausePlayback(me){
+  if(me.pausedLocal)return;
+  const now=me.ctx?me.ctx.currentTime:0;
+  for(const r of me.replies.values()){
+    if(r.segments.length)r.rendered=Math.max(r.rendered,renderedNow(me,r,now));
+  }
+  stopSources(me);
+  for(const [id,r] of [...me.replies]){
+    r.segments=[];
+    if(id==="filler"){me.replies.delete(id);continue}
+    if(!r.audible)r.started=false;
+    for(const c of r.chunks)c.scheduled=(c.start+c.length)<=r.rendered;
+    if(!r.finishedAcked&&r.chunks.length)sendAck(me,id,r.rendered,"paused");
+  }
+  me.pausedLocal=true;me.next=me.ctx?me.ctx.currentTime:0;
+}
+function resumePlayback(me){
+  if(!me.pausedLocal)return;
+  me.pausedLocal=false;
+  cancelStart(me);
+  me.tracker.cancel();
+  clearTimeout(me.turnTimer);me.turnTimer=null;
+  me.next=me.ctx?me.ctx.currentTime:0;
+  for(const r of me.replies.values())if(r.id!=="filler"&&!r.finishedAcked)scheduleReply(me,r);
+}
+function interrupted(me){
+  const now=me.ctx?me.ctx.currentTime:0;
+  for(const r of me.replies.values()){
+    const pos=Math.max(r.rendered||0,renderedNow(me,r,now));
+    r.rendered=pos;
+    if(r.id!=="filler"&&!r.finishedAcked&&r.chunks.length)sendAck(me,r.id,pos,"stopped");
+  }
+  for(const r of me.replies.values())if(r.id!=="filler"&&!r.finishedAcked)forgetId(me,r.id);
+  if(me.lastTagged&&me.lastTagged!=="filler"&&!me.replies.get(me.lastTagged)?.finishedAcked)forgetId(me,me.lastTagged);
+  stopSources(me);me.replies.clear();me.next=0;me.pausedLocal=false;me.lastTagged=null;
+}
+function legacyPlay(me,data){
+  const pcm=decodePcm(data);if(!pcm.length)return;
+  me.tracker.pcm(performance.now());
+  const buf=pcmBuffer(me,pcm),s=me.ctx.createBufferSource();s.buffer=buf;s.connect(me.ctx.destination);
+  const at=Math.max(me.ctx.currentTime+.03,me.next);s.start(at);me.next=at+buf.duration;
+  me.sources.add(s);
+  waitForPlayback(me,at,()=>me.sources.has(s));
+  s.onended=()=>{me.sources.delete(s);setTimeout(()=>idle(me),250)};
+}
+
+const VOICE_LEVEL=500;
 async function begin(t,resume){
   if(c)return;
-  const me=c={t,muted:false,started:Date.now(),delays:[],sources:new Set(),next:0,retries:0};
+  const me=c={t,muted:false,started:Date.now(),sources:new Set(),replies:new Map(),cancelled:new Set(),
+    pausedLocal:false,contract:false,lastTagged:null,loud:0,tracker:new LatencyTracker(),turnTimer:null,
+    startCheck:null,next:0,retries:0};
   $("home").hidden=true;$("call").hidden=false;$("log").textContent="";$("stats").textContent="";
   $("mute").textContent="Mute";$("mute").setAttribute("aria-pressed","false");setState("Connecting");
   try{
@@ -140,9 +334,19 @@ async function begin(t,resume){
     quiet.gain.value=0;src.connect(node).connect(quiet).connect(me.ctx.destination);
     node.port.onmessage=e=>{
       if(!me.live||me.ws.readyState!==1)return;
-      // Remember when the user was last heard, to time the wait. Ignore the mic while a reply plays.
-      if(!me.muted&&!me.sources.size){const x=new Int16Array(e.data);let sum=0;for(const v of x)sum+=v*v;
-        if(Math.sqrt(sum/x.length)>500)me.heard=performance.now()}
+      if(!me.muted){
+        const x=new Int16Array(e.data);let sum=0;for(const v of x)sum+=v*v;
+        const loud=Math.sqrt(sum/x.length)>VOICE_LEVEL,now=performance.now();
+        if(!me.sources.size&&!me.pausedLocal){
+          me.loud=loud?me.loud+1:0;
+          if(loud){me.tracker.voice(now);armTimeout(me)}
+        }else if(me.pausedLocal){
+          if(loud){me.tracker.voice(now);armTimeout(me)}
+        }else if(me.contract){
+          me.loud=loud?me.loud+1:0;
+          if(me.loud>=2){me.tracker.voice(now);armTimeout(me);pausePlayback(me)}
+        }
+      }
       const pcm=me.muted?new ArrayBuffer(e.data.byteLength):e.data;
       me.ws.send(JSON.stringify({realtimeInput:{audio:{mimeType:"audio/pcm;rate=16000",data:b64(pcm)}}}));
     };
@@ -151,9 +355,7 @@ async function begin(t,resume){
   try{if(!await voiceReady(s=>{if(c===me)setState(`Loading the voice, ${s}s`)})||c!==me)return}
   catch(e){if(c===me){hang();$("error").textContent=e.message}return}
   me.started=Date.now();setState("Connecting");
-  me.clock=setInterval(()=>{const s=Math.floor((Date.now()-me.started)/1000);
-    const d=[...me.delays].sort((a,b)=>a-b),mid=d.length?`, usual wait ${d[d.length>>1].toFixed(1)}s`:"";
-    $("stats").textContent=`${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}${mid}`},1000);
+  me.clock=setInterval(()=>drawStats(me),1000);
   connect(me,resume);
 }
 async function lock(){const me=c;try{if(me)me.wake=await navigator.wakeLock.request("screen")}catch{}}
@@ -164,44 +366,51 @@ function connect(me,resume){
   ws.onmessage=e=>{if(c===me&&me.ws===ws)handle(me,JSON.parse(e.data),resume)};
   ws.onclose=e=>{
     if(c!==me||me.ws!==ws)return;
-    me.live=false;silence(me);me.bot=null;
+    me.live=false;me.tracker.missing(performance.now());drawStats(me);silence(me);me.bot=null;
     if(e.code===1008||me.retries>=6){hang();$("error").textContent=e.reason||"The call dropped. Press Continue to pick it up.";return}
     // A call that never connected has nothing to pick up yet.
     const again=resume||!!me.opened;
     me.retries++;setState("Reconnecting");setTimeout(()=>{if(c===me)connect(me,again)},Math.min(500*2**me.retries,8000));
   };
 }
-function silence(me){for(const s of me.sources)try{s.stop()}catch{}me.sources.clear();me.next=0}
-function idle(me){if(c===me&&me.live&&!me.sources.size&&!me.waiting)setState(me.muted?"Muted":"Listening")}
-function play(me,data){
-  const raw=atob(data),n=raw.length>>1;if(!n)return;
-  const buf=me.ctx.createBuffer(1,n,24000),out=buf.getChannelData(0);
-  for(let i=0;i<n;i++){let v=raw.charCodeAt(2*i)|raw.charCodeAt(2*i+1)<<8;if(v>32767)v-=65536;out[i]=v/32768}
-  const s=me.ctx.createBufferSource();s.buffer=buf;s.connect(me.ctx.destination);
-  const at=Math.max(me.ctx.currentTime+.03,me.next);s.start(at);me.next=at+buf.duration;
-  me.sources.add(s);s.onended=()=>{me.sources.delete(s);setTimeout(()=>idle(me),250)};
+function silence(me){
+  stopSources(me);
+  clearTimeout(me.turnTimer);me.turnTimer=null;
+  me.tracker?.cancel();
+  if(me.replies)me.replies.clear();
+  me.next=0;me.pausedLocal=false;me.lastTagged=null;
 }
-const OPEN="[The call has just connected. In two short sentences, open the discussion with one interesting angle or claim, then let the user respond.]";
+function idle(me){if(c===me&&me.live&&!me.sources.size&&!me.waiting&&!me.pausedLocal)setState(me.muted?"Muted":"Listening")}
+const OPEN="[The call has just connected. In one short, useful sentence, open the discussion with one interesting angle or claim, then let the user respond. Keep it brief.]";
 function handle(me,m,resumed){
   if(m.setupComplete){
-    me.live=true;me.retries=0;me.waiting=false;idle(me);
+    me.live=true;me.retries=0;me.waiting=false;silence(me);me.contract=false;me.cancelled.clear();
+    idle(me);
     if(resumed)line("note","Picked up where you left off");
     else{me.opened=true;me.ws.send(JSON.stringify({clientContent:{turns:[{role:"user",parts:[{text:OPEN}]}],turnComplete:true}}))}
     return}
   if("searching" in m){me.waiting=true;setState("Searching");me.note=line("note","Searching: "+m.searching);return}
   if(m.search){if(me.note)me.note.textContent=`Searched: ${m.search.query} (${m.search.ok?m.search.seconds+"s":"failed"})`;return}
   const s=m.serverContent;if(!s)return;
-  if(s.interrupted){silence(me);me.bot=null;me.waiting=false;idle(me)}
+  if(s.playback?.action==="pause"){if(me.contract)pausePlayback(me)}
+  if(s.playback?.action==="resume")resumePlayback(me);
+  if(s.interrupted){interrupted(me);me.bot=null;me.waiting=false;idle(me)}
   if(s.inputTranscription?.text){me.bot=null;line("line you",s.inputTranscription.text);me.waiting=!me.sources.size;if(me.waiting)setState("Thinking")}
   for(const p of s.modelTurn?.parts||[])if(p.inlineData?.data){
-    if(me.heard&&!me.sources.size){const d=(performance.now()-me.heard)/1000;if(d<15)me.delays.push(d);me.heard=0}
-    me.waiting=false;setState("Speaking");play(me,p.inlineData.data)}
+    me.waiting=false;setState("Speaking");
+    if(s.playback&&s.playback.reply!=null)onTaggedAudio(me,s.playback,decodePcm(p.inlineData.data));
+    else legacyPlay(me,p.inlineData.data);
+  }
   if(s.outputTranscription?.text){const stay=atEnd();if(!me.bot)me.bot=line("line","");{const w=s.outputTranscription.text;me.bot.textContent+=(/[.!?।]$/.test(me.bot.textContent)&&/^[\p{L}\p{N}]/u.test(w)?" ":"")+w}if(stay)toEnd()}
-  if(s.turnComplete){me.bot=null;me.waiting=false;idle(me)}
+  if(s.turnComplete){
+    if(me.lastTagged){const r=me.replies.get(me.lastTagged);if(r){r.complete=true;maybeFinish(me,r)}}
+    me.bot=null;me.waiting=false;idle(me)
+  }
 }
 function hang(){
   const me=c;c=null;asking++;if(!me)return;
-  clearInterval(me.clock);me.ws?.close();silence(me);me.mic?.getTracks().forEach(t=>t.stop());me.ctx?.close();me.wake?.release?.();
+  sendTiming(me,me.tracker.missing(performance.now()));
+  clearTimeout(me.turnTimer);clearInterval(me.clock);me.ws?.close();silence(me);me.mic?.getTracks().forEach(t=>t.stop());me.ctx?.close();me.wake?.release?.();
   $("call").hidden=true;$("home").hidden=false;$("error").textContent="";shown="";setTimeout(refresh,400);
 }
 $("end").onclick=hang;

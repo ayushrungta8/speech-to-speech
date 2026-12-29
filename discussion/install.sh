@@ -6,17 +6,22 @@
 set -euo pipefail
 D=/home/t3-admin/discussion-test; S="$(cd "$(dirname "$0")" && pwd)"
 install -d -o t3-admin -g t3-admin "$D" "$D/data"
-install -o t3-admin -g t3-admin -m 644 "$S"/{app.py,index.html,dictate.py,dictate.html} "$D/"
-if [ ! -d "$D/gateway" ]; then
-  # A copy, so that later changes to the live service do not reach the test, or the other way round.
-  install -d "$D/gateway" && cp -r "$S/../src/realtime_voice" "$D/gateway/" && chown -R t3-admin:t3-admin "$D/gateway"
-  sed -i 's/^      stream_batch_sentences: 1$/&\n      chat_size: 500\n      compact_history: false/' "$D/gateway/realtime_voice/pipeline-whole-turn.yaml"
+install -o t3-admin -g t3-admin -m 644 "$S"/{app.py,index.html,dictate.py,dictate.html,memory.py} "$D/"
+# A copy, so that later changes to the live service do not reach the test, or the other way round.
+# Existing code and its local config change only with GATEWAY_UPGRADE=1; GATEWAY_ROLLBACK=1 restores .rollback.
+fresh=0
+if [ ! -e "$D/gateway" ] && [ "${GATEWAY_ROLLBACK:-0}" != 1 ]; then fresh=1; fi
+GATEWAY_OWNER=t3-admin:t3-admin GATEWAY_UPGRADE="${GATEWAY_UPGRADE:-0}" GATEWAY_ROLLBACK="${GATEWAY_ROLLBACK:-0}" \
+  bash "$S/../scripts/upgrade-gateway.sh" "$S/../src/realtime_voice" "$D/gateway"
+if [ "$fresh" = 1 ]; then
+  # Nothing here shows words while the user is still speaking, so only finished turns are transcribed.
+  # Long turns are cut at a quiet moment, because Gemma hears at most 30 seconds.
+  Y="$D/gateway/realtime_voice/pipeline-whole-turn.yaml"
+  grep -q '^      chat_size: 500$' "$Y" || sed -i 's/^      stream_batch_sentences: 1$/&\n      chat_size: 500/' "$Y"
+  grep -q '^      compact_history: false$' "$Y" || sed -i '/^      chat_size: 500$/a\      compact_history: false' "$Y"
+  sed -i 's/options: {device: cpu}/options: {device: cpu, enable_live_transcription: false}/' "$Y"
+  grep -q max_window_s "$Y" || sed -i 's/^      openai_stt_timeout: 12$/&\n      openai_stt_max_window_s: 25/' "$Y"
 fi
-# Nothing here shows words while the user is still speaking, so only finished turns are transcribed.
-# Long turns are cut at a quiet moment, because Gemma hears at most 30 seconds.
-Y="$D/gateway/realtime_voice/pipeline-whole-turn.yaml"
-sed -i 's/options: {device: cpu}/options: {device: cpu, enable_live_transcription: false}/' "$Y"
-grep -q max_window_s "$Y" || sed -i 's/^      openai_stt_timeout: 12$/&\n      openai_stt_max_window_s: 25/' "$Y"
 # Gemma hears Hinglish. Its CUDA libraries are copied, so that other lab work cannot remove them.
 if [ ! -d "$D/gemma" ]; then
   mv "$D/stt-trial/g" "$D/gemma"

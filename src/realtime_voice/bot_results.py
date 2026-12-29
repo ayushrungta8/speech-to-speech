@@ -18,6 +18,11 @@ INSTRUCTION = (
     "this bot is still busy, and never blame a bot that the request only mentions. For unknown, or an update that says "
     "the outcome is unknown, say you do not know whether it went through and offer to check. Never call that a failure, "
     "and never offer to retry before checking, because the action could happen twice. "
+    "A delegate result can carry a stable job_id and revision. To replace an earlier read-only lookup, call delegate "
+    "again with that job_id and the complete revised request; do not use a job_id for unrelated work. A changed action "
+    "is read back and needs a fresh yes, never an earlier yes. A superseded result is stale and must not be spoken. "
+    "Say something was cancelled only when a result or update says the worker cancelled it. Concrete progress may be "
+    "mentioned, but an unknown outcome stays unknown. "
     "Never read raw error text aloud, and never put it in a delegate request."
 )
 
@@ -61,35 +66,50 @@ def short_request(request):
     return line if len(line) <= 80 else line[:79].rstrip() + "…"
 
 
-def running(messages):
-    """The requests a bot has accepted in this conversation and not yet reported on."""
-    requests, names, opened = {}, set(), {}
+def _running_details(messages):
+    details, names, opened = {}, set(), {}
     for message in messages:
         content = message.get("content")
         for call in message.get("tool_calls") or ():
             try:
-                requests[call["id"]] = str(json.loads(call["function"]["arguments"])["request"])
+                arguments = json.loads(call["function"]["arguments"])
+                details[call["id"]] = {
+                    "request": str(arguments["request"]),
+                    "job_id": arguments.get("job_id"),
+                    "revision": arguments.get("revision"),
+                }
             except (KeyError, TypeError, ValueError):
                 continue
-        if message.get("role") == "tool" and message.get("tool_call_id") in requests:
+        if message.get("role") == "tool" and message.get("tool_call_id") in details:
             try:
-                accepted = is_receipt(json.loads(content))
+                receipt = json.loads(content)
+                accepted = is_receipt(receipt)
             except (TypeError, ValueError):
                 accepted = False
+                receipt = None
             if accepted:
                 call_id = message["tool_call_id"]
-                opened[call_id] = requests[call_id]
-                names.add(short_request(requests[call_id]))
+                info = dict(details[call_id])
+                if isinstance(receipt, dict):
+                    info["job_id"] = receipt.get("job_id", info["job_id"])
+                    info["revision"] = receipt.get("revision", info["revision"])
+                opened[call_id] = info
+                names.add(short_request(info["request"]))
         elif message.get("role") == "user" and isinstance(content, str) and is_update(content) and ". Result: " in content:
             title = content.split(". Result: ", 1)[0]
             named = [name for name in names if title.endswith(": " + name)]
-            settled = [call_id for call_id, request in opened.items() if short_request(request) in named]
+            settled = [call_id for call_id, info in opened.items() if short_request(info["request"]) in named]
             # The words sent can differ from the model's. With one request open, there is no doubt which it was.
             if not named and len(opened) == 1:
                 settled = list(opened)
             for call_id in settled[:1]:
                 del opened[call_id]
     return list(opened.values())
+
+
+def running(messages):
+    """The requests a bot has accepted in this conversation and not yet reported on."""
+    return [info["request"] for info in _running_details(messages)]
 
 
 STILL_WORKING = (
@@ -111,10 +131,18 @@ def settle(text, jobs):
 
 def with_running(messages):
     """Add the running requests to the user's newest words, where a model weighs them against the new ask."""
-    requests = running(messages)
-    if not requests:
+    details = _running_details(messages)
+    if not details:
         return messages
-    note = RUNNING.format(requests="; ".join(json.dumps(request, ensure_ascii=False) for request in requests))
+    labels = []
+    for info in details:
+        label = json.dumps(info["request"], ensure_ascii=False)
+        if info.get("job_id"):
+            revision = info.get("revision")
+            suffix = f", revision {revision}" if revision is not None else ""
+            label += f" (job_id {info['job_id']}{suffix})"
+        labels.append(label)
+    note = RUNNING.format(requests="; ".join(labels))
     for index in range(len(messages) - 1, -1, -1):
         content = messages[index].get("content")
         if messages[index].get("role") != "user" or not isinstance(content, str) or is_update(content):
