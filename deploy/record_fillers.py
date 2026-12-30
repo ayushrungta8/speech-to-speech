@@ -1,5 +1,6 @@
 """Record the short fillers of normal calls in Hinglish, in Maya's voice. Run as root."""
 import io
+import sys
 import wave
 from pathlib import Path
 
@@ -9,9 +10,9 @@ import numpy as np
 # The file is named after the English filler that the call service picks. What is said is its Hinglish match.
 SAY = {"yeah": "हाँ.", "oh": "अच्छा?", "really": "सच में?", "wow": "वाह.", "ohnice": "अरे वाह!", "ohgreat": "अरे, बढ़िया!",
        "haha": "Haha.", "ohno": "अरे, ओह.", "ahsorry": "अरे, sorry यार.", "ohthatstough": "हाँ, मुश्किल है ये.",
-       "ihearyou": "हाँ, समझ रही हूँ.", "so": "तो,", "okay": "ठीक है."}
+       "ihearyou": "हाँ, समझ आ रहा है.", "so": "तो,", "okay": "ठीक है."}
 KEY = Path("/etc/openmaus-realtime/speech-api-key").read_text().strip()
-VOICE = "tanushree"
+VOICE = (sys.argv[1] if len(sys.argv) > 1 else "tanushree").strip().lower()
 OUT = Path("/home/t3-admin/voice/fillers-hinglish") / VOICE
 
 

@@ -44,10 +44,11 @@ def test_uses_the_final_pick_and_drops_a_stale_guess(monkeypatch):
 
 
 
-def test_uses_saved_clips_and_the_default_voice_for_unknown_names(tmp_path, monkeypatch):
+def test_uses_saved_clips_only_for_a_matching_voice(tmp_path, monkeypatch):
     (tmp_path / "f02").mkdir()
     (tmp_path / "f02" / "ohno.pcm").write_bytes(b"no")
     monkeypatch.setenv("REALTIME_FILLER_DIR", str(tmp_path))
     monkeypatch.setenv("SPEECH_VOICE", "f02")
-    assert filler.recorded("puck") == filler.recorded("f02") == {"Oh no.": b"no"}
+    assert filler.recorded("f02") == {"Oh no.": b"no"}
+    assert filler.recorded("puck") is None
     assert filler.recorded("liora") is None

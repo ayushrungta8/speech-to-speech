@@ -82,10 +82,10 @@ def recorded(voice):
     if not root:
         return None
     names = {path.name: path for path in Path(root).iterdir() if path.is_dir()}
-    # An unknown name is spoken by the default voice, and Liora is made live.
+    # Only use saved clips recorded for this exact voice; other voices generate fillers live.
     if voice == "liora":
         return None
-    folder = names.get(voice) or names.get(os.environ.get("SPEECH_VOICE", ""))
+    folder = names.get(voice)
     if folder is None:
         return None
     return {text: (folder / f"{slug(text)}.pcm").read_bytes()
